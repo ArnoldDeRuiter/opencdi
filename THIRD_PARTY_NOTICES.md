@@ -2,7 +2,7 @@
 
 ## E-Di emulator (https://github.com/whatever-industries/edi_emulator)
 
-Used in: CPU timing and conformance tests under `crates/m68k/tests/`.
+Used in: CPU timing and conformance tests under `crates/m68k/tests/`; VMPEG display and picture period registers in `src/dvc.rs`.
 
     MIT License
 

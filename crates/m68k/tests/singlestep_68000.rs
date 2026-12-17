@@ -235,7 +235,5 @@ const KNOWN_FAILS: &[(&str, u64)] = &[
     ("ASL", 2),   // two outlier vectors whose final state is unrelated to the initial one
     ("ASR", 3736), // register-count shift past the operand width: C and X differ
     ("CHK", 321),  // N flag after an in-range check
-    ("DIVS", 1900), // flags on overflow
-    ("DIVU", 1248), // C not cleared on overflow
     ("RTE", 4011), // 68010-style frame with a format word, as on the 68070
 ];

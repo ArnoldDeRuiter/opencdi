@@ -162,14 +162,17 @@ impl SlaveHle {
         }
     }
 
+    #[inline]
+    fn channel_has_pending_irq(ch: &SlaveChannel) -> bool {
+        ch.out_count > 0 && ch.out_index == 0 && ch.out_cmd != 0xF6
+    }
+
     pub fn read(&mut self, offset: u32) -> u16 {
         let ch_idx = ((offset >> 1) & 3) as usize;
         if self.channels[ch_idx].out_count > 0 {
             let val = self.channels[ch_idx].out_buf[self.channels[ch_idx].out_index];
-
-            if self.channels[ch_idx].out_index == 0 {
-                self.irq_pending = false;
-            }
+            let was_first_byte = self.channels[ch_idx].out_index == 0;
+            let was_irq_channel = self.channels[ch_idx].out_cmd != 0xF6;
 
             let ch = &mut self.channels[ch_idx];
             ch.out_index += 1;
@@ -179,6 +182,13 @@ impl SlaveHle {
                 println!("[SLAVE R CH0] val=0x{:02X} (left={})", val, ch.out_count);
             }
 
+            if was_first_byte && was_irq_channel {
+                // Only drop IRQ2 when no other channel still holds an unread IRQ-bearing reply.
+                // Synchronous polled reads (e.g. 0xF6 NTSC/PAL on Ch2) must never clear another channel's IRQ.
+                self.irq_pending = self.channels.iter().any(Self::channel_has_pending_irq);
+            }
+
+            let ch = &mut self.channels[ch_idx];
             if ch.out_count == 0 {
                 ch.out_index = 0;
                 ch.out_cmd = 0;
@@ -296,12 +306,16 @@ impl SlaveHle {
                     }
                 } else if ch.in_index == ch.in_count {
                     if (ch.in_buf[0] & 0xF0) == 0xC0 {
+                        // cdapdriv encodes the 4 mute flags (bit 7 of LL, LR, RR, RL) into bits 3..0
+                        // of the 0xC0..0xCF command byte and masks the 4 payload bytes with 0x7F.
+                        let mute_mask = ch.in_buf[0] & 0x0F;
                         for i in 0..4 {
-                            let idx = ch.in_buf[i + 1] as usize;
-                            self.attenuation[i] = if idx < ATTENUATION_TABLE.len() {
-                                ATTENUATION_TABLE[idx]
-                            } else {
+                            let muted = (mute_mask & (1 << (3 - i))) != 0;
+                            let idx = (ch.in_buf[i + 1] & 0x7F) as usize;
+                            self.attenuation[i] = if muted || idx >= ATTENUATION_TABLE.len() {
                                 0
+                            } else {
+                                ATTENUATION_TABLE[idx]
                             };
                         }
                     }
@@ -415,6 +429,9 @@ impl SlaveHle {
                     ch.pending_buf[2] = data[2];
                     ch.pending_buf[3] = data[3];
                 }
+                if !in_flight_read && assert_irq {
+                    self.irq_pending = true;
+                }
                 return;
             }
         }
@@ -429,7 +446,11 @@ impl SlaveHle {
             ch.pending_cmd = 0;
         }
         if assert_irq {
-            self.irq_deferred = true;
+            if ch_idx == 0 {
+                self.irq_pending = true;
+            } else {
+                self.irq_deferred = true;
+            }
         }
     }
 
@@ -459,6 +480,21 @@ impl SlaveHle {
 
         self.prepare_readback(0, &[b0, b1, b2, b3], 0xF7, true);
     }
+
+    /// Drops any unread CH0 pointer packet left over from BIOS shell auto-boot before the disc opens `/ptr`,
+    /// without disturbing an active multi-byte read (`out_index > 0`) or pending replies on CH1..CH3.
+    pub fn clear_unread_pointer_click(&mut self) {
+        let ch = &mut self.channels[0];
+        if ch.out_index == 0 {
+            ch.out_count = 0;
+            ch.out_cmd = 0;
+            ch.pending_count = 0;
+            ch.pending_cmd = 0;
+            ch.pending_buf = [0; 8];
+            self.input_mouse_btn = 0;
+            self.irq_pending = self.channels.iter().any(Self::channel_has_pending_irq);
+        }
+    }
 }
 
 opencdi::impl_state!(SlaveChannel {
@@ -486,5 +522,125 @@ mod tests {
             assert_eq!(s.disc_state, 0x02);
             assert_eq!(&s.channels[3].out_buf[..4], &[0xB0, 0x00, 0x02, 0x15]);
         }
+    }
+
+    #[test]
+    fn ch0_mouse_protocol_and_immediate_irq() {
+        let mut s = SlaveHle::new();
+        s.update_mouse(300, 280, 0);
+        assert!(s.irq_pending, "ch0 mouse packet must raise IRQ2 immediately without waiting for tick()");
+
+        let read_byte = |slave: &mut SlaveHle| (slave.read(0) & 0xFF) as u8;
+        let expected_hdr = (((300 & 0x380) >> 7) as u8) | (0x01 << 3);
+        assert_eq!(read_byte(&mut s), expected_hdr);
+        assert!(!s.irq_pending, "reading first byte clears irq_pending");
+
+        // Update mid-transfer stages in pending_buf without corrupting remaining bytes.
+        s.update_mouse(340, 280, 0);
+        assert!(!s.irq_pending);
+        assert_eq!(read_byte(&mut s), (300 & 0x7F) as u8);
+        assert_eq!(read_byte(&mut s), ((280 & 0x380) >> 7) as u8);
+        assert_eq!(read_byte(&mut s), (280 & 0x7F) as u8);
+        assert!(s.irq_pending, "promoting staged packet at end of read reasserts irq_pending");
+        assert_eq!(read_byte(&mut s), (((340 & 0x380) >> 7) as u8) | (0x01 << 3));
+        assert_eq!(read_byte(&mut s), (340 & 0x7F) as u8);
+        let _ = read_byte(&mut s);
+        let _ = read_byte(&mut s);
+
+        // Quick click (press then release before CPU reads byte 0) preserves both packets in order.
+        s.update_mouse(400, 250, 1);
+        s.update_mouse(400, 250, 0);
+        assert!(s.irq_pending);
+        let b0_down = read_byte(&mut s);
+        assert_ne!(b0_down & 0x38, 0x08, "first packet must retain button press");
+        for _ in 0..3 { let _ = read_byte(&mut s); }
+        assert!(s.irq_pending, "release packet promoted with IRQ");
+        let b0_up = read_byte(&mut s);
+        assert_eq!(b0_up & 0x38, 0x08, "second packet must deliver button release");
+    }
+
+    #[test]
+    fn ch2_attenuation_honors_mute_bits_in_command_nibble() {
+        let mut s = SlaveHle::new();
+        let send = |slave: &mut SlaveHle, pkt: [u8; 5]| {
+            for b in pkt {
+                slave.write(4, b as u16);
+            }
+        };
+
+        // SS_Atten(0x00800080) -> LL=0dB, LR=mute, RR=0dB, RL=mute -> cmd=0xC5, payload=[0,0,0,0]
+        send(&mut s, [0xC5, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(s.attenuation, [0xFF, 0, 0xFF, 0]);
+
+        // SS_Atten(0x01800180) -> LL=-1dB (0xE4), LR=mute, RR=-1dB (0xE4), RL=mute
+        send(&mut s, [0xC5, 0x01, 0x00, 0x01, 0x00]);
+        assert_eq!(s.attenuation, [0xE4, 0, 0xE4, 0]);
+
+        // SS_Atten(0x80808080) -> all 4 paths muted -> cmd=0xCF, payload=[0,0,0,0]
+        send(&mut s, [0xCF, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(s.attenuation, [0, 0, 0, 0]);
+
+        // Unmuted cross-mix -> cmd=0xC0, payload=[0, 6, 0, 6]
+        send(&mut s, [0xC0, 0x00, 0x06, 0x00, 0x06]);
+        assert_eq!(s.attenuation, [0xFF, 0x80, 0xFF, 0x80]);
+    }
+
+    #[test]
+    fn synchronous_ch2_poll_and_ch3_read_preserve_pending_ch0_pointer_irq() {
+        let mut s = SlaveHle::new();
+        // Queue a CH0 button press packet (raises IRQ2).
+        s.update_mouse(320, 240, 1);
+        assert!(s.irq_pending);
+
+        // Synchronous polled 0xF6 (NTSC/PAL status) on CH3 -> reply on CH2 without IRQ.
+        // Reading CH2 must NOT clear the pending CH0 IRQ2!
+        s.write(6, 0xF6);
+        assert_eq!((s.read(4) & 0xFF) as u8, 0xF6);
+        assert_eq!((s.read(4) & 0xFF) as u8, 0x02);
+        assert!(s.irq_pending, "synchronous Ch2 0xF6 read must preserve unread Ch0 pointer IRQ");
+
+        // Even if a CH3 status reply is also pending and read first, CH0 IRQ2 must stay asserted.
+        s.prepare_readback(3, &[0xB0, 0x00, 0x02, 0x15], 0xB0, true);
+        assert_eq!((s.read(6) & 0xFF) as u8, 0xB0);
+        assert!(s.irq_pending, "reading Ch3 while Ch0 still has an unread packet must keep IRQ2 asserted");
+
+        // Now reading CH0 drains the click and promotes any staged release packet cleanly.
+        s.update_mouse(350, 240, 0);
+        for _ in 0..4 {
+            let _ = s.read(0);
+        }
+        assert!(s.irq_pending, "staged release packet promoted after Ch0 click drained");
+    }
+
+    #[test]
+    fn clear_unread_pointer_click_drops_stale_boot_click_but_preserves_inflight_transfer() {
+        let mut s = SlaveHle::new();
+        // Simulate BIOS shell auto-boot click queued after shell closed /ptr
+        s.update_mouse(575, 335, 1);
+        assert!(s.irq_pending);
+        s.clear_unread_pointer_click();
+        assert!(!s.irq_pending);
+
+        // Centering at disc launch must deliver button=0 (no leaked click)
+        s.update_mouse(384, 280, 0);
+        assert!(s.irq_pending);
+        let b0 = (s.read(0) & 0xFF) as u8;
+        assert_eq!(b0 & 0x38, 0x08, "disc launch pointer must have button released");
+        for _ in 0..3 { let _ = s.read(0); }
+
+        // Mid-transfer read (`out_index > 0`) must NOT be truncated by clear_unread_pointer_click
+        s.update_mouse(400, 250, 1);
+        let first = (s.read(0) & 0xFF) as u8;
+        assert_ne!(first & 0x38, 0x08);
+        s.clear_unread_pointer_click();
+        assert_eq!(s.channels[0].out_index, 1);
+        assert_eq!(s.channels[0].out_count, 3);
+        for _ in 0..3 { let _ = s.read(0); }
+
+        // Pending CH3 IRQ must be preserved when clearing CH0
+        s.update_mouse(575, 335, 1);
+        s.prepare_readback(3, &[0xB0, 0x00, 0x02, 0x15], 0xB0, true);
+        s.clear_unread_pointer_click();
+        assert!(s.irq_pending, "CH3 pending IRQ must survive CH0 clear");
     }
 }

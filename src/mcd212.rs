@@ -189,6 +189,7 @@ pub struct Mcd212 {
     pub matte_control: [u32; 8],
     pub backdrop_color: u32,
     pub mosaic_hold: [u32; 2],
+    pub weight_latch: [u8; 2],
     pub weight_factor: [[u8; 768]; 2],
     pub matte_flag: [[bool; 768]; 2],
 
@@ -287,6 +288,7 @@ impl Mcd212 {
             matte_control: [0; 8],
             backdrop_color: 0,
             mosaic_hold: [0; 2],
+            weight_latch: [0; 2],
             weight_factor: [[0; 768]; 2],
             matte_flag: [[false; 768]; 2],
 
@@ -348,6 +350,7 @@ impl Mcd212 {
         self.matte_control = [0; 8];
         self.backdrop_color = 0;
         self.mosaic_hold = [0; 2];
+        self.weight_latch = [0; 2];
         self.weight_factor = [[0; 768]; 2];
         self.matte_flag = [[false; 768]; 2];
         self.blink_time = 0;
@@ -603,7 +606,6 @@ impl Mcd212 {
             }
             0xD0..=0xD7 => {
                 self.matte_control[(reg & 7) as usize] = val;
-                self.update_matte_arrays();
             }
             0xD8 => {
                 if PATH == 0 {
@@ -622,26 +624,27 @@ impl Mcd212 {
             }
             0xDB => {
                 if PATH == 0 {
-                    self.weight_factor[0][0] = val as u8;
-                    self.update_matte_arrays();
+                    self.weight_latch[0] = (val & 0x3F) as u8;
                 }
             }
             0xDC => {
                 if PATH == 1 {
-                    self.weight_factor[1][0] = val as u8;
-                    self.update_matte_arrays();
+                    self.weight_latch[1] = (val & 0x3F) as u8;
                 }
             }
             _ => {}
         }
     }
 
-    fn update_matte_arrays(&mut self) {
+    /// Evaluates matte weight factors and region flags for the current active scanline.
+    /// Per MCD-212 silicon (`mcd212rev0.pdf` p. 62), weight latches persist across scanlines
+    /// while matte region flags (`MF0`/`MF1`) reset to `false` at `x = 0` of each scanline.
+    fn evaluate_line_mattes(&mut self) {
         let width = 768;
         let num_mattes = if (self.image_coding_method & (1 << 19)) != 0 { 2 } else { 1 };
 
         let mut latched_mf = [false, false];
-        let mut latched_wf = [self.weight_factor[0][0], self.weight_factor[1][0]];
+        let mut latched_wf = self.weight_latch;
         let mut matte_idx = [0usize, 4usize];
 
         for x in 0..width {
@@ -673,6 +676,7 @@ impl Mcd212 {
             self.matte_flag[0][x] = latched_mf[0];
             self.matte_flag[1][x] = latched_mf[1];
         }
+        self.weight_latch = latched_wf;
     }
 
     #[inline]
@@ -712,9 +716,8 @@ impl Mcd212 {
             // End of frame / Start of VBLANK
             self.csrr[0] &= !CSR1R_DA;
 
-            // Process ICA: Path 1 then Path 0 for correct hardware precedence (Path 0 wins)
-            self.process_ica::<1>();
-            self.process_ica::<0>();
+            // Process ICA: Path 1 and Path 0 run in lockstep (one instruction per step; Path 0 wins same-step ties)
+            self.process_ica();
 
             if (self.dcr[0] & DCR_DCA_BIT) != 0 {
                 self.dca[0] = self.get_dcp::<0>();
@@ -738,15 +741,8 @@ impl Mcd212 {
 
             frame_completed = true;
         } else if line >= vblank_lines && line < vblank_lines + active_lines {
-            // Active display lines
+            // Active display lines (DCA runs during HBLANK after VSR scanout in render_scanline)
             self.csrr[0] |= CSR1R_DA;
-
-            if (self.dcr[1] & DCR_DCA_BIT) != 0 {
-                self.process_dca::<1>();
-            }
-            if (self.dcr[0] & DCR_DCA_BIT) != 0 {
-                self.process_dca::<0>();
-            }
         } else {
             // VBLANK lines
             self.csrr[0] &= !CSR1R_DA;
@@ -787,156 +783,168 @@ impl Mcd212 {
         frame_completed
     }
 
-    fn process_ica<const PATH: usize>(&mut self) {
-        if (self.dcr[PATH] & DCR_ICA_BIT) == 0 {
-            return;
-        }
+    #[inline(always)]
+    fn read_dc_word<const PATH: usize>(&self, byte_addr: usize) -> Option<u32> {
+        let plane = if PATH == 0 { &self.plane_a[..] } else { &self.plane_b[..] };
+        let bytes: [u8; 4] = plane.get(byte_addr..byte_addr + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(bytes))
+    }
 
-        // LCT depends on current frame parity
-        let mut addr = if (self.csrr[0] & CSR1R_PA) != 0 {
-            0x202
-        } else {
-            0x200
+    fn step_ica<const PATH: usize>(&mut self, addr: &mut u32) -> bool {
+        let Some(cmd) = self.read_dc_word::<PATH>((*addr as usize) * 2) else {
+            return false;
         };
+        *addr += 2;
+        if let Some(log) = self.dc_log.as_mut() { log.push((self.scanline as u16, PATH as u8, cmd)); }
 
-        let max_to_process = 32 * 120;
-        for _ in 0..max_to_process {
-            let byte_addr = (addr as usize) * 2;
-            let cmd = if PATH == 0 {
-                if byte_addr + 4 > self.plane_a.len() {
-                    break;
-                }
-                u32::from_be_bytes([
-                    self.plane_a[byte_addr],
-                    self.plane_a[byte_addr + 1],
-                    self.plane_a[byte_addr + 2],
-                    self.plane_a[byte_addr + 3],
-                ])
-            } else {
-                if byte_addr + 4 > self.plane_b.len() {
-                    break;
-                }
-                u32::from_be_bytes([
-                    self.plane_b[byte_addr],
-                    self.plane_b[byte_addr + 1],
-                    self.plane_b[byte_addr + 2],
-                    self.plane_b[byte_addr + 3],
-                ])
-            };
-            addr += 2;
-            if let Some(log) = self.dc_log.as_mut() { log.push((self.scanline as u16, PATH as u8, cmd)); }
-
-            match (cmd >> 24) as u8 {
-                0x00..=0x0F => return, // STOP
-                0x10..=0x1F => {}      // NOP
-                0x20..=0x2F => {
-                    // RELOAD DCP
-                    self.set_dcp::<PATH>(cmd & 0x003F_FFFC);
-                }
-                0x30..=0x3F => {
-                    // RELOAD DCP and STOP
-                    self.set_dcp::<PATH>(cmd & 0x003F_FFFC);
-                    return;
-                }
-                0x40..=0x4F => {
-                    // RELOAD VSR (ICA jump)
-                    addr = ((cmd & 0x0007_FFFF) / 2) as u32;
-                }
-                0x50..=0x5F => {
-                    // RELOAD VSR and STOP
-                    self.set_vsr::<PATH>(cmd & 0x003F_FFFF);
-                    return;
-                }
-                0x60..=0x6F => {
-                    // INTERRUPT
-                    self.csrr[1] |= 1 << (2 - PATH);
-                    self.vblank_irq |= (self.csrw[PATH] & CSRW_DI) == 0;
-                }
-                0x78..=0x7F => {
-                    // RELOAD DISPLAY PARAMETERS
-                    self.set_display_parameters::<PATH>((cmd & 0x1F) as u8);
-                }
-                reg => {
-                    self.set_register::<PATH>(reg, cmd & 0x00FF_FFFF);
-                }
+        match (cmd >> 24) as u8 {
+            0x00..=0x0F => false, // STOP
+            0x10..=0x1F => true,  // NOP
+            0x20..=0x2F => {
+                // RELOAD DCP
+                self.set_dcp::<PATH>(cmd & 0x003F_FFFC);
+                true
+            }
+            0x30..=0x3F => {
+                // RELOAD DCP and STOP
+                self.set_dcp::<PATH>(cmd & 0x003F_FFFC);
+                false
+            }
+            0x40..=0x4F => {
+                // RELOAD VSR (ICA jump)
+                *addr = ((cmd & 0x0007_FFFF) / 2) as u32;
+                true
+            }
+            0x50..=0x5F => {
+                // RELOAD VSR and STOP
+                self.set_vsr::<PATH>(cmd & 0x003F_FFFF);
+                false
+            }
+            0x60..=0x6F => {
+                // INTERRUPT
+                self.csrr[1] |= 1 << (2 - PATH);
+                self.vblank_irq |= (self.csrw[PATH] & CSRW_DI) == 0;
+                true
+            }
+            0x78..=0x7F => {
+                // RELOAD DISPLAY PARAMETERS
+                self.set_display_parameters::<PATH>((cmd & 0x1F) as u8);
+                true
+            }
+            reg => {
+                self.set_register::<PATH>(reg, cmd & 0x00FF_FFFF);
+                true
             }
         }
     }
 
-    fn process_dca<const PATH: usize>(&mut self) {
-        let trace_this = false;
-        let start_addr = ((self.dca[PATH] & 0x0007_FFFC) / 2) as usize;
-        let mut addr = start_addr;
-        let mut count = 0;
-        let max = 64;
-        let mut processing = true;
+    fn process_ica(&mut self) {
+        // LCT depends on current frame parity
+        let is_interlaced = (self.dcr[0] & DCR_SM_BIT) != 0;
+        let start = if is_interlaced && (self.csrr[0] & CSR1R_PA) != 0 {
+            0x202
+        } else {
+            0x200
+        };
+        let mut addr = [start, start];
+        let mut active = [
+            (self.dcr[0] & DCR_ICA_BIT) != 0,
+            (self.dcr[1] & DCR_ICA_BIT) != 0,
+        ];
 
-        while processing && count < max {
-            let byte_addr = addr * 2;
-            let cmd = if PATH == 0 {
-                if byte_addr + 4 > self.plane_a.len() {
-                    break;
-                }
-                u32::from_be_bytes([
-                    self.plane_a[byte_addr],
-                    self.plane_a[byte_addr + 1],
-                    self.plane_a[byte_addr + 2],
-                    self.plane_a[byte_addr + 3],
-                ])
-            } else {
-                if byte_addr + 4 > self.plane_b.len() {
-                    break;
-                }
-                u32::from_be_bytes([
-                    self.plane_b[byte_addr],
-                    self.plane_b[byte_addr + 1],
-                    self.plane_b[byte_addr + 2],
-                    self.plane_b[byte_addr + 3],
-                ])
-            };
-            addr += 2;
-            if let Some(log) = self.dc_log.as_mut() { log.push((self.scanline as u16, PATH as u8, cmd)); }
-            count += 4;
-
-            if trace_this {
-                println!("  [Scanline {} DCA{} cmd] 0x{:08X}", self.scanline, PATH, cmd);
+        let max_to_process = 32 * 120;
+        for _ in 0..max_to_process {
+            if !active[0] && !active[1] {
+                break;
             }
-            match (cmd >> 24) as u8 {
-                0x00..=0x0F => processing = false, // STOP
-                0x10..=0x1F => {}                  // NOP
-                0x20..=0x2F => {}                  // RELOAD DCP (NOP in DCA)
-                0x30..=0x3F => {
-                    // RELOAD DCP and STOP
-                    self.set_dcp::<PATH>(cmd & 0x003F_FFFC);
-                    self.dca[PATH] = cmd & 0x0007_FFFC;
-                    return;
-                }
-                0x40..=0x4F => {
-                    // RELOAD VSR
-                    self.set_vsr::<PATH>(cmd & 0x003F_FFFF);
-                }
-                0x50..=0x5F => {
-                    // RELOAD VSR and STOP
-                    self.set_vsr::<PATH>(cmd & 0x003F_FFFF);
-                    processing = false;
-                }
-                0x60..=0x6F => {
-                    // INTERRUPT
-                    self.csrr[1] |= 1 << (2 - PATH);
-                    self.vblank_irq |= (self.csrw[PATH] & CSRW_DI) == 0;
-                }
-                0x78..=0x7F => {
-                    // RELOAD DISPLAY PARAMETERS
-                    self.set_display_parameters::<PATH>((cmd & 0x1F) as u8);
-                }
-                reg => {
-                    self.set_register::<PATH>(reg, cmd & 0x00FF_FFFF);
-                }
+            if active[1] {
+                active[1] = self.step_ica::<1>(&mut addr[1]);
+            }
+            if active[0] {
+                active[0] = self.step_ica::<0>(&mut addr[0]);
+            }
+        }
+    }
+
+    fn step_dca<const PATH: usize>(&mut self, addr: &mut usize) -> (bool, bool) {
+        let Some(cmd) = self.read_dc_word::<PATH>(*addr * 2) else {
+            return (false, false);
+        };
+        *addr += 2;
+        if let Some(log) = self.dc_log.as_mut() { log.push((self.scanline as u16, PATH as u8, cmd)); }
+
+        match (cmd >> 24) as u8 {
+            0x00..=0x0F => (false, false), // STOP
+            0x10..=0x1F => (true, false),  // NOP
+            0x20..=0x2F => (true, false),  // RELOAD DCP (NOP in DCA)
+            0x30..=0x3F => {
+                // RELOAD DCP and STOP
+                self.set_dcp::<PATH>(cmd & 0x003F_FFFC);
+                self.dca[PATH] = cmd & 0x0007_FFFC;
+                (false, true)
+            }
+            0x40..=0x4F => {
+                // RELOAD VSR
+                self.set_vsr::<PATH>(cmd & 0x003F_FFFF);
+                (true, false)
+            }
+            0x50..=0x5F => {
+                // RELOAD VSR and STOP
+                self.set_vsr::<PATH>(cmd & 0x003F_FFFF);
+                (false, false)
+            }
+            0x60..=0x6F => {
+                // INTERRUPT
+                self.csrr[1] |= 1 << (2 - PATH);
+                self.vblank_irq |= (self.csrw[PATH] & CSRW_DI) == 0;
+                (true, false)
+            }
+            0x78..=0x7F => {
+                // RELOAD DISPLAY PARAMETERS
+                self.set_display_parameters::<PATH>((cmd & 0x1F) as u8);
+                (true, false)
+            }
+            reg => {
+                self.set_register::<PATH>(reg, cmd & 0x00FF_FFFF);
+                (true, false)
+            }
+        }
+    }
+
+    fn process_dca(&mut self) {
+        let start_addr = [
+            ((self.dca[0] & 0x0007_FFFC) / 2) as usize,
+            ((self.dca[1] & 0x0007_FFFC) / 2) as usize,
+        ];
+        let mut addr = start_addr;
+        let mut active = [
+            (self.dcr[0] & DCR_DCA_BIT) != 0,
+            (self.dcr[1] & DCR_DCA_BIT) != 0,
+        ];
+        let mut reloaded_dcp = [false, false];
+
+        for _ in 0..16 {
+            if !active[0] && !active[1] {
+                break;
+            }
+            if active[1] {
+                let (cont, rel) = self.step_dca::<1>(&mut addr[1]);
+                active[1] = cont;
+                reloaded_dcp[1] |= rel;
+            }
+            if active[0] {
+                let (cont, rel) = self.step_dca::<0>(&mut addr[0]);
+                active[0] = cont;
+                reloaded_dcp[0] |= rel;
             }
         }
 
-        addr += (max - count) >> 1;
-        self.dca[PATH] = (addr * 2) as u32;
+        if (self.dcr[0] & DCR_DCA_BIT) != 0 && !reloaded_dcp[0] {
+            self.dca[0] = ((start_addr[0] + 32) * 2) as u32;
+        }
+        if (self.dcr[1] & DCR_DCA_BIT) != 0 && !reloaded_dcp[1] {
+            self.dca[1] = ((start_addr[1] + 32) * 2) as u32;
+        }
     }
 
     #[inline(always)]
@@ -984,11 +992,31 @@ impl Mcd212 {
         let mut vsr2 = if PATH == 1 { self.get_vsr::<0>() } else { self.get_vsr::<1>() };
 
         if icm == 0 || vsr == 0 {
-            pixels.fill(self.s_4bpp_color[0]);
+            let fill_color = self.s_4bpp_color[0];
+            pixels.fill(fill_color);
             let tp_ctrl_type = tp_ctrl & 0x07;
             let tp_check_parity = (tp_ctrl & 0x08) == 0;
             let tp_always = (tp_ctrl_type == TCR_ALWAYS) && tp_check_parity;
-            transparent.fill(tp_always);
+            let use_matte_flag = tp_ctrl_type >= TCR_MF0 && tp_ctrl_type <= TCR_MF1_KEY1;
+            let use_color_key = (tp_ctrl_type == TCR_KEY)
+                || (tp_ctrl_type == TCR_MF0_KEY1)
+                || (tp_ctrl_type == TCR_MF1_KEY1);
+            if !use_matte_flag && !use_color_key {
+                transparent.fill(tp_always);
+            } else {
+                let mask_bits = (!self.mask_color[PATH]) & 0x00FC_FCFC;
+                let tp_color_match = self.transparent_color[PATH] & mask_bits;
+                let raw_ck = use_color_key && ((mask_bits & fill_color) == tp_color_match);
+                let matte_flag_index = ((!tp_ctrl_type) & 1) as usize;
+                if use_matte_flag {
+                    for i in 0..width {
+                        let cond = raw_ck || self.matte_flag[matte_flag_index][i];
+                        transparent[i] = cond == tp_check_parity;
+                    }
+                } else {
+                    transparent.fill(raw_ck == tp_check_parity);
+                }
+            }
             return;
         }
 
@@ -1012,8 +1040,6 @@ impl Mcd212 {
         let use_matte_flag = tp_ctrl_type >= TCR_MF0 && tp_ctrl_type <= TCR_MF1_KEY1;
         let is_dyuv_rgb = (icm == ICM_DYUV) || ((icm == ICM_RGB555) && (PATH == 1));
         let use_color_key = !is_dyuv_rgb && ((tp_ctrl_type == TCR_KEY) || (tp_ctrl_type == TCR_MF0_KEY1) || (tp_ctrl_type == TCR_MF1_KEY1));
-        // With external video on, a matte region keys the plane away only inside the DVC window.
-        let ext_keys = use_matte_flag && (self.image_coding_method & ICM_EV) != 0;
 
         if icm == ICM_DYUV {
             let mut x = 0;
@@ -1054,7 +1080,7 @@ impl Mcd212 {
 
             if use_matte_flag && !tp_always {
                 for i in 0..width {
-                    transparent[i] = self.matte_flag[matte_flag_index][i] == tp_check_parity && (!ext_keys || self.external_video_present[i]);
+                    transparent[i] = self.matte_flag[matte_flag_index][i] == tp_check_parity;
                 }
             } else {
                 transparent.fill(tp_always);
@@ -1065,7 +1091,7 @@ impl Mcd212 {
 
             let mut x = 0;
             while x < width {
-                let mut rgb_tp_bit = false;
+                let mut raw_rgb_tp = false;
                 let byte = if PATH == 0 { self.plane_a[(vsr & 0x0007_FFFF) as usize] } else { self.plane_b[(vsr & 0x0007_FFFF) as usize] };
                 vsr += 1;
 
@@ -1075,7 +1101,7 @@ impl Mcd212 {
                     let blue = ((byte & 0x1F) as u32) << 3;
                     let green = (((byte & 0xE0) as u32) >> 2) + (((byte1 & 0x03) as u32) << 6);
                     let red = (((byte1 & 0x7C) as u32) >> 2) << 3;
-                    rgb_tp_bit = use_rgb_tp_bit && (((byte1 >> 7) & 1) != 0) == tp_check_parity;
+                    raw_rgb_tp = use_rgb_tp_bit && (((byte1 >> 7) & 1) != 0);
                     let c = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
                     (c, c)
                 } else if icm == ICM_CLUT4 {
@@ -1100,8 +1126,8 @@ impl Mcd212 {
                     length_m = if length != 0 { length * 2 } else { width };
                 }
 
-                let color_match0 = ((mask_bits & color0) == tp_color_match) == tp_check_parity;
-                let color_match1 = ((mask_bits & color1) == tp_color_match) == tp_check_parity;
+                let raw_ck0 = (mask_bits & color0) == tp_color_match;
+                let raw_ck1 = (mask_bits & color1) == tp_color_match;
                 let end = (x + length_m).min(width);
 
                 let mut rl_index = x;
@@ -1111,9 +1137,11 @@ impl Mcd212 {
                         pixels[rl_index + 1] = color1;
                     }
                     if !fixed_tp {
-                        transparent[rl_index] = rgb_tp_bit || (use_color_key && color_match0) || (use_matte_flag && (self.matte_flag[matte_flag_index][rl_index] == tp_check_parity) && (!ext_keys || self.external_video_present[rl_index]));
+                        let cond0 = raw_rgb_tp || (use_color_key && raw_ck0) || (use_matte_flag && self.matte_flag[matte_flag_index][rl_index]);
+                        transparent[rl_index] = cond0 == tp_check_parity;
                         if rl_index + 1 < width {
-                            transparent[rl_index + 1] = rgb_tp_bit || (use_color_key && color_match1) || (use_matte_flag && (self.matte_flag[matte_flag_index][rl_index + 1] == tp_check_parity) && (!ext_keys || self.external_video_present[rl_index + 1]));
+                            let cond1 = raw_rgb_tp || (use_color_key && raw_ck1) || (use_matte_flag && self.matte_flag[matte_flag_index][rl_index + 1]);
+                            transparent[rl_index + 1] = cond1 == tp_check_parity;
                         }
                     }
                     rl_index += 2;
@@ -1135,7 +1163,7 @@ impl Mcd212 {
     }
 
     fn get_backdrop_plane(&self) -> u32 {
-        if (self.image_coding_method & ((1 << 4) | (1 << 12) | (1 << 18))) != 0 {
+        if (self.image_coding_method & ICM_EV) != 0 {
             fixed_color_out(0xFF00_0000) // External Video Background
         } else {
             fixed_color_out(S_4BPP_DISPLAY_COLOR[(self.backdrop_color & 0x0F) as usize])
@@ -1181,7 +1209,7 @@ impl Mcd212 {
         for x in 0..width {
             let dest_x = border_width + x;
             if transparent_a[x] && transparent_b[x] {
-                out[dest_x] = if (self.image_coding_method & ((1 << 4) | (1 << 12) | (1 << 18))) != 0 {
+                out[dest_x] = if (self.image_coding_method & ICM_EV) != 0 {
                     self.external_video_line[dest_x]
                 } else {
                     self.get_backdrop_plane()
@@ -1235,6 +1263,10 @@ impl Mcd212 {
         }
     }
 
+    pub fn hardware_cursor_visible(&self) -> bool {
+        (self.cursor_control & CURCNT_EN) != 0 && self.cursor_pattern.iter().any(|&row| row != 0)
+    }
+
     fn draw_cursor(&self, scanline: usize, out: &mut [u32; 768]) {
         if (self.cursor_control & CURCNT_EN) == 0 {
             return; // Cursor is Disabled
@@ -1272,32 +1304,23 @@ impl Mcd212 {
     }
 
     pub fn render_scanline(&mut self, active_line: usize) {
-        let is_pal = self.video_mode == VideoMode::Pal && (self.dcr[0] & DCR_FD_BIT) == 0;
-        let mut draw_line = true;
-        if is_pal && (self.csrw[0] & CSR1W_ST_BIT) != 0 {
-            // In PAL with Standard Screen enabled, top 20 lines and bottom 20 lines are blank borders
-            if active_line < 20 || active_line >= (280 - 20) {
-                draw_line = false;
-            }
-        }
-
         self.csrr[0] |= CSR1R_DA;
+        self.evaluate_line_mattes();
 
         let mut mixed_line = [0u32; 768];
-        if draw_line {
-            let mut plane_a = [0u32; 768];
-            let mut plane_b = [0u32; 768];
-            let mut transparent_a = [false; 768];
-            let mut transparent_b = [false; 768];
+        let mut plane_a = [0u32; 768];
+        let mut plane_b = [0u32; 768];
+        let mut transparent_a = [false; 768];
+        let mut transparent_b = [false; 768];
 
-            self.process_vsr::<0>(&mut plane_a, &mut transparent_a);
-            self.process_vsr::<1>(&mut plane_b, &mut transparent_b);
-            self.mix_lines(&plane_a, &transparent_a, &plane_b, &transparent_b, &mut mixed_line);
-            self.draw_cursor(self.scanline, &mut mixed_line);
-        } else {
-            mixed_line.fill(0xFF00_0000);
-        }
+        self.process_vsr::<0>(&mut plane_a, &mut transparent_a);
+        self.process_vsr::<1>(&mut plane_b, &mut transparent_b);
+        self.mix_lines(&plane_a, &transparent_a, &plane_b, &transparent_b, &mut mixed_line);
+        self.draw_cursor(self.scanline, &mut mixed_line);
 
+        // Execute DCA during horizontal blanking at the end of the active scanline so register
+        // and VSR updates apply starting on the next scanline.
+        self.process_dca();
 
         let active_lines = self.effective_active_scanlines();
         let is_interlaced = (self.dcr[0] & DCR_SM_BIT) != 0;
@@ -1345,6 +1368,106 @@ impl Mcd212 {
             self.framebuffer[start..].fill(0xFF00_0000);
         }
     }
+
+    /// Returns `(is_interlaced, rendered_odd_field, y_offset)` describing the frame just
+    /// completed in `self.framebuffer`, for presentation-only de-interlacing.
+    pub fn display_interlace_info(&self) -> (bool, bool, usize) {
+        let interlaced = (self.dcr[0] & DCR_SM_BIT) != 0;
+        // CSR1R_PA toggles at the end of the final scanline, so the just-rendered field
+        // had the opposite parity.
+        let rendered_odd_field = (self.csrr[0] & CSR1R_PA) != 0;
+        let y_offset = (SCREEN_HEIGHT.saturating_sub(self.effective_active_scanlines() * 2)) / 2;
+        (interlaced, rendered_odd_field, y_offset)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CrosshairMode {
+    #[default]
+    Off,
+    Auto,
+    Always,
+}
+
+impl CrosshairMode {
+    pub fn as_ini_str(self) -> &'static str {
+        match self {
+            CrosshairMode::Off => "Off",
+            CrosshairMode::Auto => "Auto",
+            CrosshairMode::Always => "Always",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "disabled" => Some(CrosshairMode::Off),
+            "auto" => Some(CrosshairMode::Auto),
+            "always" | "on" | "1" | "true" => Some(CrosshairMode::Always),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CrosshairMode::Off => "Off",
+            CrosshairMode::Auto => "Auto (When Game Hides Cursor)",
+            CrosshairMode::Always => "Always Visible",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            CrosshairMode::Off => CrosshairMode::Auto,
+            CrosshairMode::Auto => CrosshairMode::Always,
+            CrosshairMode::Always => CrosshairMode::Off,
+        }
+    }
+
+    pub fn should_draw(self, hw_cursor_visible: bool) -> bool {
+        match self {
+            CrosshairMode::Off => false,
+            CrosshairMode::Auto => !hw_cursor_visible,
+            CrosshairMode::Always => true,
+        }
+    }
+}
+
+/// Draws a non-destructive lightgun reticle at `(x, y)` onto an XRGB8888 presentation buffer.
+pub fn draw_crosshair(fb: &mut [u32], width: usize, height: usize, x: i32, y: i32) {
+    let mut plot = |px: i32, py: i32, color: u32| {
+        if px >= 0 && py >= 0 {
+            let (ux, uy) = (px as usize, py as usize);
+            if ux < width && uy < height {
+                let idx = uy * width + ux;
+                if idx < fb.len() {
+                    fb[idx] = color;
+                }
+            }
+        }
+    };
+
+    const OUTLINE: u32 = 0xFF10_1010;
+    const ARM: u32 = 0xFFFF_FFFF;
+    const DOT: u32 = 0xFF00_E5FF;
+
+    for d in 3i32..=9i32 {
+        for &(px, py) in &[(x - d, y), (x + d, y), (x, y - d), (x, y + d)] {
+            plot(px - 1, py, OUTLINE);
+            plot(px + 1, py, OUTLINE);
+            plot(px, py - 1, OUTLINE);
+            plot(px, py + 1, OUTLINE);
+        }
+    }
+    for (ox, oy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        plot(x + ox, y + oy, OUTLINE);
+    }
+    for d in 3i32..=9i32 {
+        plot(x - d, y, ARM);
+        plot(x + d, y, ARM);
+        plot(x, y - d, ARM);
+        plot(x, y + d, ARM);
+    }
+    plot(x, y, DOT);
 }
 
 opencdi::impl_state_enum!(VideoMode { Pal = 0, Ntsc = 1 });
@@ -1353,7 +1476,7 @@ opencdi::impl_state!(Mcd212 {
     plane_a, plane_b,
     csrr, csrw, dcr, vsr, ddr, dcp, dca,
     clut, clut_bank, image_coding_method, transparency_control, plane_order, transparent_color, mask_color, dyuv_abs_start,
-    cursor_position, cursor_control, cursor_pattern, matte_control, backdrop_color, mosaic_hold, weight_factor, matte_flag,
+    cursor_position, cursor_control, cursor_pattern, matte_control, backdrop_color, mosaic_hold, weight_latch, weight_factor, matte_flag,
     blink_time, blink_active,
     framebuffer, interlace_field,
     scanline, scanline_cycles, vblank_irq, video_mode, external_video_line, external_video_present,
@@ -1391,6 +1514,345 @@ mod tests {
         m.read_reg(0x00);
         assert!(!m.int_line());
     }
+
+    #[test]
+    fn non_interlaced_process_ica_ignores_field_parity() {
+        let mut m = Mcd212::new();
+        m.dcr[0] = DCR_ICA_BIT; // SM = 0 (non-interlaced)
+        m.dcr[1] = DCR_ICA_BIT;
+        // Field 1 (0x400) branches to 0x500 (sets DCP=0x001234 / 0x00ABCD);
+        // Field 2 (0x404) branches to 0x600 (sets DCP=0x005678 / 0x00EF01).
+        m.plane_a[0x400..0x408].copy_from_slice(&[0x40, 0x00, 0x05, 0x00, 0x40, 0x00, 0x06, 0x00]);
+        m.plane_b[0x400..0x408].copy_from_slice(&[0x40, 0x00, 0x05, 0x00, 0x40, 0x00, 0x06, 0x00]);
+        m.plane_a[0x500..0x504].copy_from_slice(&[0x30, 0x00, 0x12, 0x34]);
+        m.plane_a[0x600..0x604].copy_from_slice(&[0x30, 0x00, 0x56, 0x78]);
+        m.plane_b[0x500..0x504].copy_from_slice(&[0x30, 0x00, 0xAB, 0xC0]);
+        m.plane_b[0x600..0x604].copy_from_slice(&[0x30, 0x00, 0xEF, 0x00]);
+
+        m.csrr[0] = CSR1R_PA;
+        m.tick_scanline(0);
+        assert_eq!(m.get_dcp::<0>(), 0x001234);
+        assert_eq!(m.get_dcp::<1>(), 0x00ABC0);
+
+        // Interlaced (SM = 1) selects 0x202 (0x404) when CSR1R_PA is set.
+        m.dcr[0] |= DCR_SM_BIT;
+        m.csrr[0] = CSR1R_PA;
+        m.tick_scanline(0);
+        assert_eq!(m.get_dcp::<0>(), 0x005678);
+        assert_eq!(m.get_dcp::<1>(), 0x00EF00);
+    }
+
+    #[test]
+    fn dca_executes_after_vsr_scanout_for_next_scanline() {
+        let mut m = Mcd212::new();
+        m.video_mode = VideoMode::Pal;
+        m.dcr[0] = DCR_DE_BIT | DCR_ICA_BIT | DCR_DCA_BIT; // CF=0 -> 720px active + 24px borders
+
+        let ica = [
+            0xC000_0001u32, // Plane A CLUT8
+            0xC100_0008,    // Plane A always opaque
+            0xC300_0000,    // CLUT bank 0
+            0x8100_FC00,    // CLUT[1] = green
+            0x82FC_0000,    // CLUT[2] = red
+            0xDB00_003F,    // Weight A = max
+            0x2000_1000,    // DCP = 0x1000
+            0x5000_2000,    // VSR = 0x2000 and stop
+        ];
+        for (i, &w) in ica.iter().enumerate() {
+            let off = 0x400 + i * 4;
+            m.plane_a[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        // Line 32 HBLANK DCA at 0x1000 reloads VSR to 0x3000 for line 33.
+        m.plane_a[0x1000..0x1004].copy_from_slice(&0x4000_3000u32.to_be_bytes());
+        m.plane_a[0x1004..0x1008].copy_from_slice(&0x0000_0000u32.to_be_bytes());
+        m.plane_a[0x2000..0x2168].fill(1);
+        m.plane_a[0x3000..0x3168].fill(2);
+
+        m.tick_scanline(0);
+        assert_eq!(m.get_vsr::<0>(), 0x2000);
+
+        m.tick_scanline(32);
+        m.render_line(32);
+        let p0 = m.framebuffer[24];
+        assert!(((p0 >> 8) & 0xFF) > 200 && ((p0 >> 16) & 0xFF) < 30, "line 32 must scan out 0x2000 (green), got {p0:08X}");
+        assert_eq!(m.framebuffer[0] & 0x00FF_FFFF, 0, "left 24px border must be black");
+        assert_eq!(m.get_vsr::<0>(), 0x3000, "DCA must reload VSR during line 32 HBLANK");
+
+        m.tick_scanline(33);
+        m.render_line(33);
+        let p1 = m.framebuffer[2 * SCREEN_WIDTH + 24];
+        assert!(((p1 >> 16) & 0xFF) > 200 && ((p1 >> 8) & 0xFF) < 30, "line 33 must scan out 0x3000 (red), got {p1:08X}");
+    }
+}
+
+#[cfg(test)]
+mod matte_and_dc_tests {
+    use super::*;
+
+    fn write_be32(mem: &mut [u8], addr: usize, val: u32) {
+        mem[addr..addr + 4].copy_from_slice(&val.to_be_bytes());
+    }
+
+    #[test]
+    fn interleaved_ica_preserves_later_path1_writes_and_path0_same_step_priority() {
+        let mut m = Mcd212::new();
+        m.dcr[0] = DCR_DE_BIT | DCR_ICA_BIT;
+        m.dcr[1] = DCR_DE_BIT | DCR_ICA_BIT;
+
+        // Path 0 sets startup matte control early, writes TCR on step 2, then stops.
+        let p0 = [0xD080_0000, 0xD180_0000, 0xC180_0808, 0x0000_0000];
+        for (i, &w) in p0.iter().enumerate() {
+            write_be32(&mut *m.plane_a, 0x0400 + i * 4, w);
+        }
+
+        // Path 1 runs NOPs past Path 0's matte resets, collides on step 2 (Path 0 must win),
+        // then writes shared matte control on steps 3..4 (Path 1 must persist).
+        let p1 = [
+            0x1000_0000,
+            0x1000_0000,
+            0xC180_0303,
+            0xD090_0000,
+            0xD180_02FF,
+            0x0000_0000,
+        ];
+        for (i, &w) in p1.iter().enumerate() {
+            write_be32(&mut *m.plane_b, 0x0400 + i * 4, w);
+        }
+
+        assert!(m.tick_scanline(0));
+        assert_eq!(m.transparency_control & 0x00FF_FFFF, 0x800808);
+        assert_eq!(m.matte_control[0], 0x90_0000);
+        assert_eq!(m.matte_control[1], 0x80_02FF);
+    }
+
+    #[test]
+    fn interleaved_dca_preserves_later_path1_writes_and_path0_same_step_priority() {
+        let mut m = Mcd212::new();
+        m.dcr[0] = DCR_DE_BIT | DCR_DCA_BIT | DCR_CF_BIT;
+        m.dcr[1] = DCR_DE_BIT | DCR_DCA_BIT | DCR_CF_BIT;
+        m.dca[0] = 0x1000;
+        m.dca[1] = 0x1000;
+
+        let dca0 = [0xD280_0000, 0xC180_0803, 0x0000_0000];
+        for (i, &w) in dca0.iter().enumerate() {
+            write_be32(&mut *m.plane_a, 0x1000 + i * 4, w);
+        }
+        let dca1 = [0x1000_0000, 0xC180_0303, 0xD290_0100, 0x0000_0000];
+        for (i, &w) in dca1.iter().enumerate() {
+            write_be32(&mut *m.plane_b, 0x1000 + i * 4, w);
+        }
+
+        // Active scanline HBLANK runs DCA right after VSR scanout in render_line.
+        let active_start = m.video_mode.vblank_lines();
+        m.tick_scanline(active_start);
+        m.render_line(active_start);
+        assert_eq!(m.transparency_control & 0x00FF_FFFF, 0x800803);
+        assert_eq!(m.matte_control[2], 0x90_0100);
+    }
+
+    #[test]
+    fn matte_transparency_keys_outside_dvc_window_with_icm_ev() {
+        let mut m = Mcd212::new();
+        m.dcr[0] = DCR_DE_BIT | DCR_CF_BIT;
+        m.dcr[1] = DCR_DE_BIT | DCR_CF_BIT;
+        m.csrr[0] = CSR1R_DA;
+        m.set_register::<0>(0xC0, ICM_EV | ((ICM_CLUT7 as u32) << 8) | (ICM_CLUT7 as u32));
+        m.set_register::<0>(0xC2, 0); // Plane A in front, Plane B behind
+
+        m.set_vsr::<0>(0x1000);
+        m.set_vsr::<1>(0x1000);
+        m.plane_a[0x1000..0x1000 + 768].fill(1);
+        m.plane_b[0x1000..0x1000 + 768].fill(1);
+        m.clut[1] = 0x00FF_1010; // Plane A: red
+        m.clut[129] = 0x0010_FF10; // Plane B (CLUT bank 2): green
+        m.set_register::<0>(0xDB, 63);
+        m.set_register::<1>(0xDC, 63);
+
+        // DVC active window only covers x=32..735; outer strips have external_video_present = false.
+        m.external_video_present.fill(false);
+        m.external_video_present[32..736].fill(true);
+        m.external_video_line.fill(0xFF00_0000);
+        m.external_video_line[32..736].fill(0xFF12_3456);
+
+        let y_off = (SCREEN_HEIGHT.saturating_sub(m.effective_active_scanlines() * 2)) / 2;
+        let row_start = y_off * SCREEN_WIDTH;
+
+        // Case 1: Horizontal wipe (Plane A = TCR_MF0, Plane B = opaque 0x08).
+        // Matte switches MF0 = 1 at x = 0x2C0 (704); x=736..767 must uncover Plane B, not stay Plane A.
+        m.set_register::<0>(0xC1, 0x0080_0800 | (TCR_MF0 as u32));
+        m.set_register::<0>(0xD0, 0x9002C0);
+        m.render_scanline(0);
+        let row = &m.framebuffer[row_start..row_start + 768];
+        let red_left = (row[700] >> 16) & 0xFF;
+        let green_mid = (row[720] >> 8) & 0xFF;
+        let green_edge = (row[750] >> 8) & 0xFF;
+        assert!(red_left > 150 && ((row[700] >> 8) & 0xFF) < 40, "x=700 should stay Plane A red: {:#010X}", row[700]);
+        assert_eq!(row[750], row[720], "x=750 outside DVC window must match Plane B at x=720");
+        assert!(green_mid > 150 && green_edge > 150, "x=750 should uncover Plane B green: {:#010X}", row[750]);
+
+        // Case 2: Full-screen matte for FMV (both planes = TCR_MF0, MF0 = 1 across 0..766).
+        // Outer DVC border x=0..31 and x=736..766 must show DVC border (black), not Plane A/B graphics.
+        m.set_vsr::<0>(0x1000);
+        m.set_vsr::<1>(0x1000);
+        m.set_register::<0>(0xC1, 0x0080_0000 | ((TCR_MF0 as u32) << 8) | (TCR_MF0 as u32));
+        m.set_register::<0>(0xD0, 0x900000);
+        m.set_register::<0>(0xD1, 0x8002FF);
+        m.render_scanline(0);
+        let row = &m.framebuffer[row_start..row_start + 768];
+        assert_eq!(row[10], 0xFF00_0000);
+        assert_eq!(row[384], 0xFF12_3456);
+        assert_eq!(row[750], 0xFF00_0000);
+    }
+
+    #[test]
+    fn icm_reserved_bits_4_and_12_do_not_enable_external_video() {
+        let mut m = Mcd212::new();
+        m.dcr[0] = DCR_DE_BIT | DCR_CF_BIT;
+        m.dcr[1] = DCR_DE_BIT | DCR_CF_BIT;
+        m.csrr[0] = CSR1R_DA;
+        m.set_register::<0>(0xC1, 0x0080_0000); // Both planes always transparent (TCR_ALWAYS)
+        m.set_register::<0>(0xD8, 0x09); // Bright blue backdrop color
+        m.set_vsr::<0>(0x1000);
+        m.set_vsr::<1>(0x1000);
+        m.external_video_line.fill(0xFF12_3456);
+
+        let y_off = (SCREEN_HEIGHT.saturating_sub(m.effective_active_scanlines() * 2)) / 2;
+        let row_start = y_off * SCREEN_WIDTH;
+        let expected_backdrop = fixed_color_out(S_4BPP_DISPLAY_COLOR[0x09]);
+        assert_ne!(expected_backdrop, 0xFF12_3456);
+
+        // MCD212 0xC0 value 0x001313 (e.g. Lucky Luke / Vision Factory) sets reserved bits 4 & 12
+        // with EV bit 18 clear: external video must stay disabled and backdrop must show cleanly.
+        m.set_register::<0>(0xC0, 0x0000_1313);
+        m.render_scanline(0);
+        let row = &m.framebuffer[row_start..row_start + 768];
+        assert_eq!(row[10], expected_backdrop);
+        assert_eq!(row[384], expected_backdrop);
+        assert_eq!(row[750], expected_backdrop);
+
+        // Setting bit 18 (ICM_EV) must route external_video_line through transparent planes.
+        m.set_vsr::<0>(0x1000);
+        m.set_vsr::<1>(0x1000);
+        m.set_register::<0>(0xC0, ICM_EV | 0x0000_1313);
+        m.render_scanline(0);
+        let row = &m.framebuffer[row_start..row_start + 768];
+        assert_eq!(row[10], 0xFF12_3456);
+        assert_eq!(row[384], 0xFF12_3456);
+        assert_eq!(row[750], 0xFF12_3456);
+    }
+
+    #[test]
+    fn matte_weight_factor_persists_across_scanlines_while_region_flags_reset() {
+        let mut m = Mcd212::new();
+        m.dcr[0] = DCR_DE_BIT | DCR_CF_BIT;
+        m.dcr[1] = DCR_DE_BIT | DCR_CF_BIT;
+        m.set_register::<0>(0xDB, 63);
+        m.set_register::<1>(0xDC, 63);
+        // Steel Machine style: x=0 resets MF0=0, x=64 sets wf_B=42, x=100 sets MF0=1,
+        // x=704 sets wf_B=0, x=706 sets wf_A=0 (consecutive matte slots 0..4 so no STOP op intervenes).
+        m.set_register::<0>(0xD0, 0x08 << 20);
+        m.set_register::<0>(0xD1, (0x06 << 20) | (42 << 10) | 64);
+        m.set_register::<0>(0xD2, (0x09 << 20) | 100);
+        m.set_register::<0>(0xD3, (0x06 << 20) | (0 << 10) | 704);
+        m.set_register::<0>(0xD4, (0x04 << 20) | (0 << 10) | 706);
+
+        // Line 0 starts with ICA weights [63, 63], ends with [0, 0] at x=704..767.
+        m.evaluate_line_mattes();
+        assert_eq!(m.weight_factor[0][0], 63);
+        assert_eq!(m.weight_factor[1][0], 63);
+        assert_eq!(m.weight_factor[1][64], 42);
+        assert_eq!(m.weight_factor[1][704], 0);
+        assert_eq!(m.weight_factor[0][706], 0);
+        assert!(m.matte_flag[0][700]);
+
+        // Line 1 inherits wf=[0, 0] from end of line 0 across x=0..63, while MF0 resets to false.
+        m.evaluate_line_mattes();
+        assert_eq!(m.weight_factor[0][0..64], [0; 64]);
+        assert_eq!(m.weight_factor[1][0..64], [0; 64]);
+        assert!(!m.matte_flag[0][99]);
+        assert!(m.matte_flag[0][100]);
+        assert_eq!(m.weight_factor[1][64], 42);
+        assert_eq!(m.weight_factor[1][703], 42);
+        assert_eq!(m.weight_factor[1][704], 0);
+        assert_eq!(m.weight_factor[0][706], 0);
+    }
+
+    #[test]
+    fn inverted_combined_tcr_uses_nor_semantics() {
+        let mut m = Mcd212::new();
+        m.dcr[0] = DCR_DE_BIT | DCR_CF_BIT;
+        m.set_register::<0>(0xC0, ICM_CLUT8 as u32);
+        // Plane A uses inverted TCR_MF0_KEY1 (0x08 | 0x05 = 0x0D -> transparent iff !(ck || mf0)).
+        m.set_register::<0>(0xC1, 0x08 | (TCR_MF0_KEY1 as u32));
+        m.set_register::<0>(0xC4, 0x00FC_0000); // Color key = CLUT[2] (red)
+        m.set_register::<0>(0xC7, 0x0000_0000); // Full mask (all bits compared)
+        m.clut[1] = 0x0000_FC00; // non-key green
+        m.clut[2] = 0x00FC_0000; // color-key red
+
+        // 4 regions:
+        // x=0..15:   !ck, !mf0  -> transparent = true
+        // x=16..31:   ck, !mf0  -> transparent = false
+        // x=32..47:   ck,  mf0  -> transparent = false
+        // x=48..63:  !ck,  mf0  -> transparent = false
+        m.plane_a[0x1000..0x1008].fill(1);
+        m.plane_a[0x1008..0x1018].fill(2);
+        m.plane_a[0x1018..0x1020].fill(1);
+        m.set_vsr::<0>(0x1000);
+        m.matte_flag[0][0..32].fill(false);
+        m.matte_flag[0][32..64].fill(true);
+
+        let mut pixels = [0u32; 768];
+        let mut tp = [false; 768];
+        m.process_vsr::<0>(&mut pixels, &mut tp);
+
+        assert!(tp[..16].iter().all(|&t| t), "!ck && !mf0 must be transparent under inverted TCR_MF0_KEY1");
+        assert!(tp[16..32].iter().all(|&t| !t), "ck && !mf0 must be opaque under inverted TCR_MF0_KEY1");
+        assert!(tp[32..48].iter().all(|&t| !t), "ck && mf0 must be opaque under inverted TCR_MF0_KEY1");
+        assert!(tp[48..64].iter().all(|&t| !t), "!ck && mf0 must be opaque under inverted TCR_MF0_KEY1");
+    }
+
+    #[test]
+    fn icm_off_plane_evaluates_matte_flag_for_external_video_punchthrough() {
+        // Loving for a Lifetime uses ICM_EV=1 with one plane in ICM_DYUV + TCR_MF0 and the
+        // disabled plane (ICM_OFF) in TCR_MF0_KEY1 to punch a matte window to external DVC video.
+        let mut m = Mcd212::new();
+        m.dcr[0] = DCR_DE_BIT | DCR_CF_BIT | DCR_FD_BIT;
+        m.dcr[1] = DCR_DE_BIT;
+        m.image_coding_method = ICM_EV | (ICM_DYUV as u32); // Plane A = DYUV, Plane B = ICM_OFF (0)
+        m.transparency_control = ((TCR_MF0_KEY1 as u32) << 8) | (TCR_MF0 as u32);
+        m.plane_order = 0; // Plane A in front of Plane B
+        m.set_vsr::<0>(0x1000);
+        m.set_vsr::<1>(0);
+        // Set MF0 = 1 across x=112..652
+        m.set_register::<0>(0xD0, 0x08 << 20);
+        m.set_register::<0>(0xD1, (0x09 << 20) | 112);
+        m.set_register::<0>(0xD2, (0x08 << 20) | 652);
+        m.set_register::<0>(0xD3, 0x00 << 20);
+
+        m.external_video_present.fill(true);
+        m.external_video_line.fill(0xFF44_88CC);
+        m.scanline = 100;
+        m.render_scanline(0);
+
+        let y_offset = (SCREEN_HEIGHT.saturating_sub(m.effective_active_scanlines() * 2)) / 2;
+        let line = &m.framebuffer[y_offset * SCREEN_WIDTH..(y_offset + 1) * SCREEN_WIDTH];
+        let ext = 0xFF44_88CC;
+        assert_eq!(line[112], ext, "external video must show through matte window on x=112");
+        assert_eq!(line[651], ext, "external video must show through matte window on x=651");
+        assert_ne!(line[100], ext, "Plane A must remain visible outside matte window");
+        assert_ne!(line[660], ext, "Plane A must remain visible outside matte window");
+
+        // Inverted parity (0x08 | TCR_MF0_KEY1) must invert matte transparency on an ICM_OFF plane too.
+        let mut tp_inv = [false; 768];
+        let mut pix = [0u32; 768];
+        m.transparency_control = (((0x08 | TCR_MF0_KEY1) as u32) << 8) | (TCR_MF0 as u32);
+        m.matte_flag[0][0..112].fill(false);
+        m.matte_flag[0][112..652].fill(true);
+        m.matte_flag[0][652..768].fill(false);
+        m.process_vsr::<1>(&mut pix, &mut tp_inv);
+        assert!(tp_inv[100], "outside MF0 must be transparent with inverted TCR_MF0_KEY1");
+        assert!(!tp_inv[200], "inside MF0 must be opaque with inverted TCR_MF0_KEY1");
+    }
 }
 
 #[cfg(test)]
@@ -1413,5 +1875,34 @@ mod level_tests {
     fn fixed_colors_map_to_studio_range() {
         assert_eq!(full_to_studio(0), 16);
         assert_eq!(full_to_studio(255), 235);
+    }
+
+    #[test]
+    fn crosshair_modes_and_bounds_clipping() {
+        assert!(!CrosshairMode::Off.should_draw(false));
+        assert!(CrosshairMode::Auto.should_draw(false));
+        assert!(!CrosshairMode::Auto.should_draw(true));
+        assert!(CrosshairMode::Always.should_draw(true));
+        assert_eq!(CrosshairMode::Off.next(), CrosshairMode::Auto);
+        assert_eq!(CrosshairMode::Auto.next(), CrosshairMode::Always);
+        assert_eq!(CrosshairMode::Always.next(), CrosshairMode::Off);
+        assert_eq!(CrosshairMode::from_str_opt("auto"), Some(CrosshairMode::Auto));
+        assert_eq!(CrosshairMode::from_str_opt("always"), Some(CrosshairMode::Always));
+        assert_eq!(CrosshairMode::from_str_opt("off"), Some(CrosshairMode::Off));
+
+        let mut m = Mcd212::new();
+        assert!(!m.hardware_cursor_visible());
+        m.cursor_control = CURCNT_EN;
+        assert!(!m.hardware_cursor_visible(), "empty pattern means invisible cursor");
+        m.cursor_pattern[0] = 0x8000;
+        assert!(m.hardware_cursor_visible());
+
+        let mut fb = vec![0xFF20_2020u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        draw_crosshair(&mut fb, SCREEN_WIDTH, SCREEN_HEIGHT, 0, 0);
+        draw_crosshair(&mut fb, SCREEN_WIDTH, SCREEN_HEIGHT, 767, 559);
+        draw_crosshair(&mut fb, SCREEN_WIDTH, SCREEN_HEIGHT, 384, 280);
+        assert_eq!(fb[0], 0xFF00_E5FF);
+        assert_eq!(fb[280 * SCREEN_WIDTH + 384], 0xFF00_E5FF);
+        assert_eq!(fb[280 * SCREEN_WIDTH + 387], 0xFFFF_FFFF);
     }
 }

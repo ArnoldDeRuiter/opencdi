@@ -1,14 +1,15 @@
 [package]
 name = "opencdi"
-version = "0.3.0"
+version = "0.4.5"
 edition = "2024"
-authors = ["Gianluca \"sigsantilio\" <https://github.com/sigsantilio>", "ArnoldDeRuiter", "OpenCDi contributors"]
+authors = ["Gianluca \"sigsantilio\" <https://github.com/sigsantilio>", "ArnoldDeRuiter", "whatever-industries", "OpenCDi contributors"]
 description = "A standalone & Libretro Philips CD-i emulator in Rust"
 repository = "https://github.com/sigsantilio/opencdi"
+autobins = false
 
 [features]
 default = ["host"]
-host = ["dep:winit", "dep:softbuffer", "dep:cpal", "dep:gilrs", "dep:env_logger", "dep:png"]
+host = ["dep:winit", "dep:softbuffer", "dep:cpal", "dep:gilrs", "dep:env_logger", "dep:png", "dep:rfd", "dep:muda"]
 
 [workspace]
 members = ["crates/opencdi-libretro"]
@@ -19,29 +20,12 @@ path = "src/main.rs"
 required-features = ["host"]
 
 [[bin]]
-name = "debug_games"
-path = "src/bin/debug_games.rs"
-required-features = ["host"]
+name = "harness"
+path = "src/bin/harness.rs"
 
 [[bin]]
-name = "test_audio_trace"
-path = "src/bin/test_audio_trace.rs"
-required-features = ["host"]
-
-[[bin]]
-name = "test_dvc"
-path = "src/bin/test_dvc.rs"
-required-features = ["host"]
-
-[[bin]]
-name = "test_vcd"
-path = "src/bin/test_vcd.rs"
-required-features = ["host"]
-
-[[bin]]
-name = "test_boot_disc"
-path = "src/bin/test_boot_disc.rs"
-required-features = ["host"]
+name = "test_slave_protocol"
+path = "src/bin/test_slave_protocol.rs"
 
 [dependencies]
 bincode = "1.3.3"
@@ -57,6 +41,11 @@ oxideav-mp2 = "0.0.10"
 png = { version = "0.18", optional = true }
 softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 winit = { version = "0.30.13", optional = true }
+
+# macOS standalone: native file dialogs, alerts and the menu bar
+[target.'cfg(target_os = "macos")'.dependencies]
+rfd = { version = "0.18", optional = true }
+muda = { version = "0.21", optional = true, default-features = false }
 
 [patch.crates-io]
 m68k = { path = "crates/m68k" }

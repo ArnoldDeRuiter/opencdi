@@ -5,8 +5,9 @@ use input::{Input, Table};
 use libretro::*;
 use opencdi::audio;
 use opencdi::bios;
+use opencdi::deinterlace::Deinterlacer;
 use opencdi::machine::Machine;
-use opencdi::mcd212::{VideoMode, SCREEN_HEIGHT, SCREEN_WIDTH};
+use opencdi::mcd212::{draw_crosshair, CrosshairMode, VideoMode, SCREEN_HEIGHT, SCREEN_WIDTH};
 use opencdi::savestate::{Reader, State};
 use std::ffi::{CStr, CString, c_char, c_uint, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -46,8 +47,52 @@ struct LoadSpec {
 
 const OPT_DVC: &CStr = c"opencdi_dvc";
 const OPT_MONO4: &CStr = c"opencdi_mono4";
+const OPT_REGION: &CStr = c"opencdi_region";
+const OPT_NVRAM_MODE: &CStr = c"opencdi_nvram_mode";
+const OPT_CROSSHAIR: &CStr = c"opencdi_crosshair";
 const OPT_LEVELS: &CStr = c"opencdi_video_levels";
+const OPT_DEINTERLACE: &CStr = c"opencdi_deinterlace";
+const OPT_DPAD_SPEED_X: &CStr = c"opencdi_dpad_speed_x";
+const OPT_DPAD_SPEED_Y: &CStr = c"opencdi_dpad_speed_y";
+const OPT_ANALOG_SPEED_X: &CStr = c"opencdi_analog_speed_x";
+const OPT_ANALOG_SPEED_Y: &CStr = c"opencdi_analog_speed_y";
+const OPT_CURSOR_BOOST: &CStr = c"opencdi_cursor_boost";
+const OPT_AUTOPLAY: &CStr = c"opencdi_autoplay";
 const NO_VALUE: retro_core_option_value = retro_core_option_value { value: std::ptr::null(), label: std::ptr::null() };
+
+const DPAD_SPEED_VALUES: [(&CStr, &CStr); 12] = [
+    (c"1", c"1 px/frame (Slowest)"),
+    (c"2", c"2 px/frame"),
+    (c"3", c"3 px/frame (Default)"),
+    (c"4", c"4 px/frame"),
+    (c"5", c"5 px/frame"),
+    (c"6", c"6 px/frame"),
+    (c"7", c"7 px/frame"),
+    (c"8", c"8 px/frame"),
+    (c"9", c"9 px/frame"),
+    (c"10", c"10 px/frame"),
+    (c"11", c"11 px/frame"),
+    (c"12", c"12 px/frame (Fastest)"),
+];
+
+const ANALOG_SPEED_VALUES: [(&CStr, &CStr); 16] = [
+    (c"1", c"1 px/frame (Slowest)"),
+    (c"2", c"2 px/frame"),
+    (c"3", c"3 px/frame"),
+    (c"4", c"4 px/frame"),
+    (c"5", c"5 px/frame"),
+    (c"6", c"6 px/frame (Default)"),
+    (c"7", c"7 px/frame"),
+    (c"8", c"8 px/frame"),
+    (c"9", c"9 px/frame"),
+    (c"10", c"10 px/frame"),
+    (c"11", c"11 px/frame"),
+    (c"12", c"12 px/frame"),
+    (c"13", c"13 px/frame"),
+    (c"14", c"14 px/frame"),
+    (c"15", c"15 px/frame"),
+    (c"16", c"16 px/frame (Fastest)"),
+];
 
 const fn option_values(list: &[(&CStr, &CStr)]) -> [retro_core_option_value; RETRO_NUM_CORE_OPTION_VALUES_MAX] {
     let mut out = [NO_VALUE; RETRO_NUM_CORE_OPTION_VALUES_MAX];
@@ -60,7 +105,7 @@ const fn option_values(list: &[(&CStr, &CStr)]) -> [retro_core_option_value; RET
 }
 
 // Core options v1, terminated by an empty entry; frontends without v1 get VARIABLES below.
-static OPTIONS: Table<[retro_core_option_definition; 4]> = Table([
+static OPTIONS: Table<[retro_core_option_definition; 14]> = Table([
     retro_core_option_definition {
         key: OPT_DVC.as_ptr(),
         desc: c"DVC cartridge (restart)".as_ptr(),
@@ -76,18 +121,98 @@ static OPTIONS: Table<[retro_core_option_definition; 4]> = Table([
         default_value: c"off".as_ptr(),
     },
     retro_core_option_definition {
+        key: OPT_REGION.as_ptr(),
+        desc: c"Console region / video standard (restart)".as_ptr(),
+        info: c"auto selects NTSC (60 Hz) or PAL (50 Hz) from filename tags, MPEG sequence headers, and PVD metadata; pal or ntsc forces that video standard regardless of filename. Takes effect when content is loaded.".as_ptr(),
+        values: option_values(&[(c"auto", c"auto"), (c"pal", c"PAL (50 Hz)"), (c"ntsc", c"NTSC (60 Hz)")]),
+        default_value: c"auto".as_ptr(),
+    },
+    retro_core_option_definition {
+        key: OPT_NVRAM_MODE.as_ptr(),
+        desc: c"Console NVRAM mode (restart)".as_ptr(),
+        info: c"per_game lets RetroArch keep separate .srm save RAM per disc (seeded from shared player settings when new); shared uses one console-wide NVRAM file across all games just like real CD-i hardware. Takes effect when content is loaded.".as_ptr(),
+        values: option_values(&[(c"per_game", c"per_game (separate .srm)"), (c"shared", c"shared (console-wide NVRAM)")]),
+        default_value: c"per_game".as_ptr(),
+    },
+    retro_core_option_definition {
+        key: OPT_CROSSHAIR.as_ptr(),
+        desc: c"Lightgun crosshair".as_ptr(),
+        info: c"Draws a non-destructive reticle at the CD-i pointer position: auto appears only when the game hides its hardware cursor (such as Mad Dog McCree GUN calibration/gameplay). Takes effect at once.".as_ptr(),
+        values: option_values(&[(c"off", c"off"), (c"auto", c"auto (when game hides cursor)"), (c"always", c"always")]),
+        default_value: c"off".as_ptr(),
+    },
+    retro_core_option_definition {
         key: OPT_LEVELS.as_ptr(),
         desc: c"Video levels".as_ptr(),
         info: c"studio passes the CD-i video levels through unchanged (black 16, white 235), as the hardware outputs them. full stretches them to 0-255 (black 0), as PC displays expect. Takes effect at once.".as_ptr(),
         values: option_values(&[(c"studio", c"studio (black 16)"), (c"full", c"full (black 0)")]),
         default_value: c"studio".as_ptr(),
     },
+    retro_core_option_definition {
+        key: OPT_DEINTERLACE.as_ptr(),
+        desc: c"De-interlacing (FMV / Interlaced)".as_ptr(),
+        info: c"Motion-adaptive presentation de-interlacer: keeps full weave resolution on static areas and reconstructs moving interlaced regions (such as FMV camera pans) without vertical jitter. Takes effect at once.".as_ptr(),
+        values: option_values(&[(c"off", c"off"), (c"on", c"on (motion-adaptive)")]),
+        default_value: c"off".as_ptr(),
+    },
+    retro_core_option_definition {
+        key: OPT_DPAD_SPEED_X.as_ptr(),
+        desc: c"Cursor D-Pad speed (horizontal)".as_ptr(),
+        info: c"Horizontal CD-i pointer speed (pixels per frame at Medium pad speed) when controlled with the D-Pad. Combines with the 3-level L button pad speed switch and R boost. Takes effect at once.".as_ptr(),
+        values: option_values(&DPAD_SPEED_VALUES),
+        default_value: c"3".as_ptr(),
+    },
+    retro_core_option_definition {
+        key: OPT_DPAD_SPEED_Y.as_ptr(),
+        desc: c"Cursor D-Pad speed (vertical)".as_ptr(),
+        info: c"Vertical CD-i pointer speed (pixels per frame at Medium pad speed) when controlled with the D-Pad. Useful because CD-i native output is 768x560. Takes effect at once.".as_ptr(),
+        values: option_values(&DPAD_SPEED_VALUES),
+        default_value: c"3".as_ptr(),
+    },
+    retro_core_option_definition {
+        key: OPT_ANALOG_SPEED_X.as_ptr(),
+        desc: c"Cursor analog stick speed (horizontal)".as_ptr(),
+        info: c"Maximum horizontal CD-i pointer speed (pixels per frame at full deflection) for the left analog stick. Movement scales proportionally beyond the inner deadzone. Takes effect at once.".as_ptr(),
+        values: option_values(&ANALOG_SPEED_VALUES),
+        default_value: c"6".as_ptr(),
+    },
+    retro_core_option_definition {
+        key: OPT_ANALOG_SPEED_Y.as_ptr(),
+        desc: c"Cursor analog stick speed (vertical)".as_ptr(),
+        info: c"Maximum vertical CD-i pointer speed (pixels per frame at full deflection) for the left analog stick. Movement scales proportionally beyond the inner deadzone. Takes effect at once.".as_ptr(),
+        values: option_values(&ANALOG_SPEED_VALUES),
+        default_value: c"6".as_ptr(),
+    },
+    retro_core_option_definition {
+        key: OPT_CURSOR_BOOST.as_ptr(),
+        desc: c"Cursor speed boost (hold R)".as_ptr(),
+        info: c"Speed multiplier applied while holding the R (or mapped boost) button on D-Pad or left analog cursor movement. Takes effect at once.".as_ptr(),
+        values: option_values(&[(c"1.0", c"Off (1.0x)"), (c"1.5", c"1.5x"), (c"2.0", c"2.0x (Default)"), (c"2.5", c"2.5x"), (c"3.0", c"3.0x")]),
+        default_value: c"2.0".as_ptr(),
+    },
+    retro_core_option_definition {
+        key: OPT_AUTOPLAY.as_ptr(),
+        desc: c"Start the disc automatically (restart)".as_ptr(),
+        info: c"on clicks PLAY CD-I in the BIOS shell once it is ready, as the standalone OpenCDi does; off leaves the shell waiting for the player, as its --no-autoplay does. Takes effect when content is loaded.".as_ptr(),
+        values: option_values(&[(c"on", c"on"), (c"off", c"off")]),
+        default_value: c"on".as_ptr(),
+    },
     retro_core_option_definition { key: std::ptr::null(), desc: std::ptr::null(), info: std::ptr::null(), values: [NO_VALUE; RETRO_NUM_CORE_OPTION_VALUES_MAX], default_value: std::ptr::null() },
 ]);
-static VARIABLES: Table<[retro_variable; 4]> = Table([
+static VARIABLES: Table<[retro_variable; 14]> = Table([
     retro_variable { key: OPT_DVC.as_ptr(), value: c"DVC cartridge (restart); auto|off".as_ptr() },
     retro_variable { key: OPT_MONO4.as_ptr(), value: c"CD-i 490 BIOS, experimental (restart); off|on".as_ptr() },
+    retro_variable { key: OPT_REGION.as_ptr(), value: c"Console region / video standard (restart); auto|pal|ntsc".as_ptr() },
+    retro_variable { key: OPT_NVRAM_MODE.as_ptr(), value: c"Console NVRAM mode (restart); per_game|shared".as_ptr() },
+    retro_variable { key: OPT_CROSSHAIR.as_ptr(), value: c"Lightgun crosshair; off|auto|always".as_ptr() },
     retro_variable { key: OPT_LEVELS.as_ptr(), value: c"Video levels; studio|full".as_ptr() },
+    retro_variable { key: OPT_DEINTERLACE.as_ptr(), value: c"De-interlacing (FMV / Interlaced); off|on".as_ptr() },
+    retro_variable { key: OPT_DPAD_SPEED_X.as_ptr(), value: c"Cursor D-Pad speed (horizontal); 3|1|2|4|5|6|7|8|9|10|11|12".as_ptr() },
+    retro_variable { key: OPT_DPAD_SPEED_Y.as_ptr(), value: c"Cursor D-Pad speed (vertical); 3|1|2|4|5|6|7|8|9|10|11|12".as_ptr() },
+    retro_variable { key: OPT_ANALOG_SPEED_X.as_ptr(), value: c"Cursor analog stick speed (horizontal); 6|1|2|3|4|5|7|8|9|10|11|12|13|14|15|16".as_ptr() },
+    retro_variable { key: OPT_ANALOG_SPEED_Y.as_ptr(), value: c"Cursor analog stick speed (vertical); 6|1|2|3|4|5|7|8|9|10|11|12|13|14|15|16".as_ptr() },
+    retro_variable { key: OPT_CURSOR_BOOST.as_ptr(), value: c"Cursor speed boost (hold R); 2.0|1.0|1.5|2.5|3.0".as_ptr() },
+    retro_variable { key: OPT_AUTOPLAY.as_ptr(), value: c"Start the disc automatically (restart); on|off".as_ptr() },
     retro_variable { key: std::ptr::null(), value: std::ptr::null() },
 ]);
 
@@ -102,6 +227,15 @@ struct Core {
     uart_line: Vec<u8>,
     state_buf: Vec<u8>,
     state_size: usize,
+    deinterlace: bool,
+    deinterlacer: Deinterlacer,
+    crosshair: CrosshairMode,
+    present_fb: Vec<u32>,
+    shared_nvram_mode: bool,
+    shared_nvram_path: Option<PathBuf>,
+    is_no_game: bool,
+    rtc_seeded: bool,
+    autoplay: autoplay::Autoplay,
 }
 
 static CALLBACKS: Mutex<Callbacks> = Mutex::new(Callbacks {
@@ -123,6 +257,15 @@ static CORE: Mutex<Core> = Mutex::new(Core {
     input: Input::new(),
     state_buf: Vec::new(),
     state_size: 0,
+    deinterlace: false,
+    deinterlacer: Deinterlacer::new(),
+    crosshair: CrosshairMode::Off,
+    present_fb: Vec::new(),
+    shared_nvram_mode: false,
+    shared_nvram_path: None,
+    is_no_game: false,
+    rtc_seeded: false,
+    autoplay: autoplay::Autoplay::new(),
 });
 static LOG: Mutex<retro_log_printf_t> = Mutex::new(None);
 static POISONED: AtomicBool = AtomicBool::new(false);
@@ -176,6 +319,18 @@ unsafe fn env_call(cmd: c_uint, data: *mut c_void) -> bool {
         Some(f) => unsafe { f(cmd, data) },
         None => false,
     }
+}
+
+fn save_directory() -> Option<PathBuf> {
+    let mut p: *const c_char = std::ptr::null();
+    // SAFETY: GET_SAVE_DIRECTORY writes a `const char *` through the pointer.
+    let ok = unsafe { env_call(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &mut p as *mut _ as *mut c_void) };
+    if !ok || p.is_null() {
+        return None;
+    }
+    // SAFETY: non-null NUL-terminated string owned by the frontend.
+    let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+    if s.is_empty() { None } else { Some(PathBuf::from(s)) }
 }
 
 fn system_directory() -> Option<PathBuf> {
@@ -270,6 +425,91 @@ fn options_updated() -> bool {
     ok && changed
 }
 
+fn parse_cursor_speed(raw: Option<&str>, default: i32, min: i32, max: i32) -> i32 {
+    raw.and_then(|s| s.trim().parse::<i32>().ok())
+        .map_or(default, |v| v.clamp(min, max))
+}
+
+fn parse_boost_x10(raw: Option<&str>) -> i32 {
+    match raw.map(str::trim) {
+        Some("1.0") => 10,
+        Some("1.5") => 15,
+        Some("2.0") => 20,
+        Some("2.5") => 25,
+        Some("3.0") => 30,
+        _ => input::DEFAULT_BOOST_X10,
+    }
+}
+
+fn parse_crosshair(raw: Option<&str>) -> CrosshairMode {
+    raw.and_then(CrosshairMode::from_str_opt).unwrap_or(CrosshairMode::Off)
+}
+
+fn resolve_shared_nvram_paths(sys_dir: &Path, mono4: bool) -> (PathBuf, PathBuf) {
+    let primary_name = if mono4 { "opencdi_shared_nvram490.bin" } else { "opencdi_shared_nvram.bin" };
+    let sys_fallback = if mono4 { "nvram_cdi490a.bin" } else { "nvram_mk48t08.bin" };
+    let base_dir = save_directory().unwrap_or_else(|| sys_dir.to_path_buf());
+    (base_dir.join(primary_name), sys_dir.join(sys_fallback))
+}
+
+fn load_shared_nvram_into_machine(m: &mut Machine, primary: &Path, fallback: &Path) {
+    let src = if primary.is_file() {
+        Some(primary)
+    } else if fallback.is_file() {
+        Some(fallback)
+    } else {
+        None
+    };
+    let Some(path) = src else { return };
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            if let Some(m4) = m.bus.mono4.as_deref_mut() {
+                m4.nvram.load_bytes(&bytes);
+                m4.nvram.dirty = false;
+            } else {
+                let n = bytes.len().min(m.bus.nvram.ram.len());
+                m.bus.nvram.ram[..n].copy_from_slice(&bytes[..n]);
+                m.bus.nvram.dirty = false;
+            }
+            log(RETRO_LOG_INFO, &format!("seeded console NVRAM from {}", path.display()));
+        }
+        Err(e) => log(RETRO_LOG_WARN, &format!("cannot read shared NVRAM {}: {}", path.display(), e)),
+    }
+}
+
+fn persist_shared_nvram(path: Option<&Path>, m: &mut Machine) {
+    let Some(path) = path else { return };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let res = if let Some(m4) = m.bus.mono4.as_deref_mut() {
+        let r = std::fs::write(path, &m4.nvram.ram);
+        if r.is_ok() {
+            m4.nvram.dirty = false;
+        }
+        r
+    } else {
+        let r = std::fs::write(path, &m.bus.nvram.ram[..]);
+        if r.is_ok() {
+            m.bus.nvram.dirty = false;
+        }
+        r
+    };
+    if let Err(e) = res {
+        log(RETRO_LOG_WARN, &format!("cannot write shared NVRAM {}: {}", path.display(), e));
+    }
+}
+
+fn read_cursor_config() -> input::CursorConfig {
+    input::CursorConfig {
+        dpad_speed_x: parse_cursor_speed(option_value(OPT_DPAD_SPEED_X).as_deref(), input::DEFAULT_DPAD_SPEED, 1, 12),
+        dpad_speed_y: parse_cursor_speed(option_value(OPT_DPAD_SPEED_Y).as_deref(), input::DEFAULT_DPAD_SPEED, 1, 12),
+        analog_speed_x: parse_cursor_speed(option_value(OPT_ANALOG_SPEED_X).as_deref(), input::DEFAULT_ANALOG_SPEED, 1, 16),
+        analog_speed_y: parse_cursor_speed(option_value(OPT_ANALOG_SPEED_Y).as_deref(), input::DEFAULT_ANALOG_SPEED, 1, 16),
+        boost_multiplier_x10: parse_boost_x10(option_value(OPT_CURSOR_BOOST).as_deref()),
+    }
+}
+
 // The IMPEG cartridge for the 490 board; only the known dump is fitted.
 fn find_impeg(dir: &Path) -> Option<PathBuf> {
     for p in candidates(dir, IMPEG_NAMES) {
@@ -316,10 +556,20 @@ fn find_dvc(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn is_ntsc_name(path: &Path, machine: &Machine) -> bool {
-    let name = path.file_stem().map(|s| s.to_string_lossy().to_uppercase()).unwrap_or_default();
-    (name.contains("(USA)") || name.contains("(JAPAN)") || name.contains("NTSC"))
-        && machine.bus.cdrom.as_ref().is_none_or(|cd| cd.disc_type != 0x20)
+fn resolve_video_mode(region_opt: Option<&str>, path: Option<&Path>, machine: &Machine) -> VideoMode {
+    match region_opt.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("pal") => VideoMode::Pal,
+        Some("ntsc") => VideoMode::Ntsc,
+        _ => {
+            let Some(p) = path else { return VideoMode::Pal };
+            let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            if machine.bus.cdrom.as_ref().and_then(|cd| cd.is_ntsc_hint(&name)).unwrap_or(false) {
+                VideoMode::Ntsc
+            } else {
+                VideoMode::Pal
+            }
+        }
+    }
 }
 
 fn boot(spec: &LoadSpec) -> Result<Machine, String> {
@@ -414,6 +664,10 @@ pub extern "C" fn retro_set_environment(cb: retro_environment_t) {
         }
         // SAFETY: SET_CONTROLLER_INFO reads a terminated `retro_controller_info` array; it is static.
         unsafe { env_call(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, input::CONTROLLER_INFO.0.as_ptr() as *mut c_void) };
+        let mut support_achievements = true;
+        // SAFETY: SET_SUPPORT_ACHIEVEMENTS reads a `bool`.
+        unsafe { env_call(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, &mut support_achievements as *mut bool as *mut c_void) };
+        disc_control::register();
         let mut version: c_uint = 0;
         // SAFETY: GET_CORE_OPTIONS_VERSION writes an `unsigned`.
         let v1 = unsafe { env_call(RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION, &mut version as *mut c_uint as *mut c_void) } && version >= 1;
@@ -473,7 +727,7 @@ pub unsafe extern "C" fn retro_get_system_info(info: *mut retro_system_info) {
         let v = retro_system_info {
             library_name: c"OpenCDI".as_ptr(),
             library_version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char,
-            valid_extensions: c"cue|chd|bin|iso".as_ptr(),
+            valid_extensions: c"cue|chd|bin|iso|m3u".as_ptr(),
             need_fullpath: true,
             block_extract: false,
         };
@@ -517,24 +771,80 @@ pub extern "C" fn retro_set_controller_port_device(port: c_uint, device: c_uint)
 
 #[unsafe(no_mangle)]
 pub extern "C" fn retro_reset() {
-    guard("retro_reset", (), true, || {
+    let descriptors = guard("retro_reset", None, true, || {
         let mut core = lock(&CORE);
-        let Some(spec) = core.spec.clone() else { return };
+        let Some(spec) = core.spec.clone() else { return None };
         match boot(&spec) {
             Ok(mut m) => {
                 if let Some(old) = core.machine.as_mut() {
-                    m.bus.nvram.ram = old.bus.nvram.ram; // reset keeps the battery-backed RAM the frontend saves
-                    if let (Some(n), Some(o)) = (m.bus.mono4.as_deref_mut(), old.bus.mono4.as_deref_mut()) {
-                        std::mem::swap(&mut n.nvram.ram, &mut o.nvram.ram); // same buffer, so the frontend's save RAM pointer stays valid
-                    }
+                    preserve_ram_buffers_on_reset(&mut m, old);
                 }
+                let descs = build_memory_descriptors(&mut m);
                 core.machine = Some(m);
                 core.input.reset();
+                core.autoplay.reset();
+                core.deinterlacer.reset();
                 core.frames_out = 0;
+                core.rtc_seeded = false;
+                Some(descs)
             }
-            Err(e) => log(RETRO_LOG_ERROR, &format!("reset failed: {}", e)),
+            Err(e) => {
+                log(RETRO_LOG_ERROR, &format!("reset failed: {}", e));
+                None
+            }
         }
-    })
+    });
+    if let Some(descs) = descriptors {
+        publish_memory_descriptors(&descs);
+    }
+}
+
+fn build_memory_descriptors(m: &mut Machine) -> Vec<retro_memory_descriptor> {
+    let flags = RETRO_MEMDESC_SYSTEM_RAM | RETRO_MEMDESC_BIGENDIAN;
+    let desc = |start: usize, buf: &mut [u8]| retro_memory_descriptor {
+        flags,
+        ptr: buf.as_mut_ptr() as *mut c_void,
+        offset: 0,
+        start,
+        select: 0,
+        disconnect: 0,
+        len: buf.len(),
+        addrspace: std::ptr::null(),
+    };
+    let mut out = vec![
+        desc(0x000000, &mut m.bus.mcd212.plane_a[..]),
+        desc(0x200000, &mut m.bus.mcd212.plane_b[..]),
+    ];
+    if m.bus.dvc.is_fitted() {
+        out.push(desc(0xD00000, &mut m.bus.dvc.ram1[..]));
+    }
+    out
+}
+
+fn publish_memory_descriptors(descriptors: &[retro_memory_descriptor]) {
+    let map = retro_memory_map {
+        descriptors: descriptors.as_ptr(),
+        num_descriptors: descriptors.len() as c_uint,
+    };
+    // SAFETY: SET_MEMORY_MAPS reads `retro_memory_map` synchronously and copies the array.
+    unsafe { env_call(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map as *const retro_memory_map as *mut c_void) };
+}
+
+// Reset keeps the host allocations backing RAM and NVRAM so SET_MEMORY_MAPS and SAVE_RAM pointers stay valid.
+fn preserve_ram_buffers_on_reset(fresh: &mut Machine, old: &mut Machine) {
+    fn reuse<const N: usize>(fresh_buf: &mut Box<[u8; N]>, old_buf: &mut Box<[u8; N]>) {
+        old_buf.copy_from_slice(&fresh_buf[..]);
+        std::mem::swap(fresh_buf, old_buf);
+    }
+    reuse(&mut fresh.bus.mcd212.plane_a, &mut old.bus.mcd212.plane_a);
+    reuse(&mut fresh.bus.mcd212.plane_b, &mut old.bus.mcd212.plane_b);
+    reuse(&mut fresh.bus.sys_ram, &mut old.bus.sys_ram);
+    reuse(&mut fresh.bus.dvc.ram1, &mut old.bus.dvc.ram1);
+    reuse(&mut fresh.bus.dvc.ram2, &mut old.bus.dvc.ram2);
+    fresh.bus.nvram.ram = old.bus.nvram.ram;
+    if let (Some(n), Some(o)) = (fresh.bus.mono4.as_deref_mut(), old.bus.mono4.as_deref_mut()) {
+        std::mem::swap(&mut n.nvram.ram, &mut o.nvram.ram);
+    }
 }
 
 // Sends the frames the emulation made this frame, hard-clipped to 16 bits.
@@ -571,31 +881,83 @@ pub extern "C" fn retro_run() {
             unsafe { poll() };
         }
         let mut core = lock(&CORE);
-        let Core { machine, input, uart_line, .. } = &mut *core;
+        let Core {
+            machine,
+            input,
+            uart_line,
+            deinterlace,
+            deinterlacer,
+            crosshair,
+            present_fb,
+            shared_nvram_mode,
+            shared_nvram_path,
+            rtc_seeded,
+            autoplay,
+            ..
+        } = &mut *core;
         let Some(m) = machine.as_mut() else { return };
         if options_updated() {
             opencdi::mcd212::set_studio_levels(option_value(OPT_LEVELS).as_deref() != Some("full"));
+            let new_deint = option_value(OPT_DEINTERLACE).as_deref() == Some("on");
+            if new_deint != *deinterlace {
+                *deinterlace = new_deint;
+                deinterlacer.reset();
+            }
+            *crosshair = parse_crosshair(option_value(OPT_CROSSHAIR).as_deref());
+            input.config = read_cursor_config();
         }
-        input.apply(cb.input_state, &mut m.bus);
+        // Seed host local time once on frame 0 (after frontend SAVE_RAM overlay, before frame 0 executes).
+        // Savestate capture/restore runs at frame >= 1 so determinism and --roundtrip stay intact.
+        if !*rtc_seeded {
+            m.bus.seed_rtc_from_host();
+            *rtc_seeded = true;
+        }
+        if autoplay.step(m) {
+            input.reset(); // the program puts its pointer back in the middle at this point too
+        }
+        // As the program skips update_input while it clicks.
+        let speed_changed = if autoplay.holds_pointer(m) { None } else { input.apply(cb.input_state, &mut m.bus) };
         m.run_frame();
+        if *shared_nvram_mode && m.bus.current_frame % 300 == 0 {
+            let dirty = m.bus.mono4.as_deref().map_or(m.bus.nvram.dirty, |m4| m4.nvram.dirty);
+            if dirty {
+                persist_shared_nvram(shared_nvram_path.as_deref(), m);
+            }
+        }
         if let Some(buf) = m.bus.uart_capture.as_mut() {
             drain_uart(buf, uart_line);
         }
         if let Some(video) = cb.video {
-            let fb = m.framebuffer();
-            // SAFETY: `fb` is SCREEN_WIDTH * SCREEN_HEIGHT XRGB8888 pixels, valid for the duration of the call.
-            unsafe { video(fb.as_ptr() as *const c_void, SCREEN_WIDTH as c_uint, SCREEN_HEIGHT as c_uint, SCREEN_WIDTH * 4) };
+            let (interlaced, odd_field, y_offset) = m.bus.mcd212.display_interlace_info();
+            let hw_cursor_visible = m.bus.mcd212.hardware_cursor_visible();
+            let fb = deinterlacer.process(m.framebuffer(), interlaced, odd_field, y_offset, *deinterlace);
+            let out_ptr = if crosshair.should_draw(hw_cursor_visible) {
+                present_fb.clear();
+                present_fb.extend_from_slice(&fb[..SCREEN_WIDTH * SCREEN_HEIGHT]);
+                let (cx, cy) = input.position();
+                draw_crosshair(present_fb, SCREEN_WIDTH, SCREEN_HEIGHT, cx, cy);
+                present_fb.as_ptr()
+            } else {
+                fb.as_ptr()
+            };
+            // SAFETY: `out_ptr` points to SCREEN_WIDTH * SCREEN_HEIGHT XRGB8888 pixels valid for this call.
+            unsafe { video(out_ptr as *const c_void, SCREEN_WIDTH as c_uint, SCREEN_HEIGHT as c_uint, SCREEN_WIDTH * 4) };
         }
         send_audio(&mut core, cb.audio_batch);
+        drop(core);
+        if let Some(speed) = speed_changed {
+            show_message(&format!("CD-i Pad Speed: {}", speed.label()));
+        }
     })
 }
 
 // Fills `core.state_buf` with the machine state plus the input translator's state.
 fn save_state(core: &mut Core) -> bool {
-    let Core { machine, input, state_buf, .. } = core;
+    let Core { machine, input, state_buf, autoplay, .. } = core;
     let Some(m) = machine.as_ref() else { return false };
     let mut fe = Vec::new();
     input.save(&mut fe);
+    autoplay.save(&mut fe);
     m.save_state(&fe, state_buf);
     true
 }
@@ -645,7 +1007,7 @@ pub extern "C" fn retro_unserialize(data: *const c_void, len: usize) -> bool {
         // SAFETY: the frontend passes a readable buffer of `len` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, len) };
         let mut core = lock(&CORE);
-        let Core { machine, input, .. } = &mut *core;
+        let Core { machine, input, autoplay, .. } = &mut *core;
         let Some(m) = machine.as_mut() else { return false };
         let fe = match m.load_state(bytes) {
             Ok(fe) => fe,
@@ -660,6 +1022,7 @@ pub extern "C" fn retro_unserialize(data: *const c_void, len: usize) -> bool {
             input.reset();
             return false;
         }
+        autoplay.load_or_launched(&mut r);
         true
     })
 }
@@ -675,6 +1038,7 @@ pub extern "C" fn retro_cheat_set(_index: c_uint, _enabled: bool, _code: *const 
 }
 
 fn load(game: *const retro_game_info) -> Result<(), String> {
+    let initial = disc_control::take_initial();
     unload();
     let dir = system_directory().ok_or("frontend gave no system directory")?;
     opencdi::mcd212::set_studio_levels(option_value(OPT_LEVELS).as_deref() != Some("full"));
@@ -699,6 +1063,7 @@ fn load(game: *const retro_game_info) -> Result<(), String> {
             None
         }
     };
+    let disc = disc_control::resolve(disc, initial)?;
     let mut fmt = RETRO_PIXEL_FORMAT_XRGB8888;
     // SAFETY: SET_PIXEL_FORMAT reads an `enum retro_pixel_format` (int-sized).
     if !unsafe { env_call(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &mut fmt as *mut c_uint as *mut c_void) } {
@@ -715,45 +1080,84 @@ fn load(game: *const retro_game_info) -> Result<(), String> {
     } else {
         find_dvc(&dir)
     };
-    let mut spec = LoadSpec { bios, dvc, disc, mode: VideoMode::Pal };
+    let region_opt = option_value(OPT_REGION);
+    let initial_mode = resolve_video_mode(region_opt.as_deref(), None, &Machine::new());
+    let mut spec = LoadSpec { bios, dvc, disc, mode: initial_mode };
     let mut m = boot(&spec)?;
-    if let Some(d) = &spec.disc {
-        if is_ntsc_name(d, &m) {
-            spec.mode = VideoMode::Ntsc;
-            m = boot(&spec)?;
-        }
+    let target_mode = resolve_video_mode(region_opt.as_deref(), spec.disc.as_deref(), &m);
+    if target_mode != spec.mode {
+        spec.mode = target_mode;
+        m = boot(&spec)?;
     }
+    let shared_nvram_mode = option_value(OPT_NVRAM_MODE).as_deref() == Some("shared");
+    let (shared_primary, shared_fallback) = resolve_shared_nvram_paths(&dir, mono4);
+    load_shared_nvram_into_machine(&mut m, &shared_primary, &shared_fallback);
+    let is_no_game = spec.disc.is_none();
     log(RETRO_LOG_INFO, &format!(
-        "BIOS {}, DVC {}, disc {}, {:?}",
+        "BIOS {}, DVC {}, disc {}, {:?}, nvram_mode={}",
         spec.bios.display(),
         spec.dvc.as_ref().map_or("none".into(), |d| d.display().to_string()),
         spec.disc.as_ref().map_or("none".into(), |d| d.display().to_string()),
-        spec.mode
+        spec.mode,
+        if shared_nvram_mode { "shared" } else { "per_game" }
     ));
+    let deinterlace = option_value(OPT_DEINTERLACE).as_deref() == Some("on");
+    let crosshair = parse_crosshair(option_value(OPT_CROSSHAIR).as_deref());
+    let cursor_config = read_cursor_config();
+    let autoplay_on = option_value(OPT_AUTOPLAY).as_deref() != Some("off");
     let mut core = lock(&CORE);
     core.machine = Some(m);
     core.spec = Some(spec);
     core.temp_disc = temp;
     core.input.reset();
+    core.input.config = cursor_config;
+    core.autoplay.enabled = autoplay_on;
+    core.autoplay.reset();
+    core.deinterlace = deinterlace;
+    core.deinterlacer.reset();
+    core.crosshair = crosshair;
+    core.shared_nvram_mode = shared_nvram_mode;
+    core.shared_nvram_path = Some(shared_primary);
+    core.is_no_game = is_no_game;
+    core.rtc_seeded = false;
     core.frames_out = 0;
     core.state_size = 0;
+    let descs = core.machine.as_mut().map(build_memory_descriptors).unwrap_or_default();
+    drop(core);
+    publish_memory_descriptors(&descs);
     Ok(())
 }
 
 fn unload() {
     let mut core = lock(&CORE);
     flush_uart_line(&mut core.uart_line);
-    if let Some(m) = core.machine.as_ref() {
+    let persist_target = if core.shared_nvram_mode || core.is_no_game {
+        core.shared_nvram_path.clone()
+    } else {
+        None
+    };
+    let frames_out = core.frames_out;
+    if let Some(m) = core.machine.as_mut() {
+        if let Some(ref p) = persist_target {
+            persist_shared_nvram(Some(p.as_path()), m);
+        }
         let a = &m.bus.cdic.audio;
         log(RETRO_LOG_INFO, &format!(
             "audio: {} frames sent; received main={} sfx={} mpeg={}; prefill restarts main={} sfx={} mpeg={}; hold warnings main={} sfx={} mpeg={}",
-            core.frames_out, a.main.frames_in, a.sfx.frames_in, a.mpeg.frames_in, a.main.restarts, a.sfx.restarts, a.mpeg.restarts, a.main.warnings, a.sfx.warnings, a.mpeg.warnings
+            frames_out, a.main.frames_in, a.sfx.frames_in, a.mpeg.frames_in, a.main.restarts, a.sfx.restarts, a.mpeg.restarts, a.main.warnings, a.sfx.warnings, a.mpeg.warnings
         ));
     }
     core.machine = None;
     core.spec = None;
+    disc_control::clear();
+    core.shared_nvram_path = None;
+    core.shared_nvram_mode = false;
+    core.is_no_game = false;
+    core.rtc_seeded = false;
     core.state_size = 0;
     core.state_buf = Vec::new();
+    core.present_fb.clear();
+    core.deinterlacer.reset();
     if let Some(p) = core.temp_disc.take() {
         let _ = std::fs::remove_file(p);
     }
@@ -791,7 +1195,9 @@ pub extern "C" fn retro_get_region() -> c_uint {
 pub extern "C" fn retro_get_memory_data(id: c_uint) -> *mut c_void {
     guard("retro_get_memory_data", std::ptr::null_mut(), true, || {
         let mut core = lock(&CORE);
+        let shared = core.shared_nvram_mode;
         match (id, core.machine.as_mut()) {
+            (RETRO_MEMORY_SAVE_RAM, _) if shared => std::ptr::null_mut(),
             (RETRO_MEMORY_SAVE_RAM, Some(m)) => match m.bus.mono4.as_deref_mut() {
                 Some(m4) => m4.nvram.ram.as_mut_ptr() as *mut c_void,
                 None => m.bus.nvram.ram.as_mut_ptr() as *mut c_void,
@@ -807,6 +1213,7 @@ pub extern "C" fn retro_get_memory_size(id: c_uint) -> usize {
     guard("retro_get_memory_size", 0, true, || {
         let core = lock(&CORE);
         match (id, core.machine.as_ref()) {
+            (RETRO_MEMORY_SAVE_RAM, _) if core.shared_nvram_mode => 0,
             (RETRO_MEMORY_SAVE_RAM, Some(m)) => m.bus.mono4.as_deref().map_or(m.bus.nvram.ram.len(), |m4| m4.nvram.ram.len()),
             (RETRO_MEMORY_SYSTEM_RAM, Some(m)) => m.bus.mcd212.plane_a.len(),
             _ => 0,
@@ -881,6 +1288,159 @@ mod tests {
         assert!(!POISONED.load(Ordering::SeqCst), "retro_deinit clears the poison");
     }
 
+    #[test]
+    fn static_ffi_tables_are_null_terminated() {
+        assert!(OPTIONS.0.last().unwrap().key.is_null(), "OPTIONS must end with null terminator");
+        assert!(VARIABLES.0.last().unwrap().key.is_null(), "VARIABLES must end with null terminator");
+        assert!(input::DESCRIPTORS.0.last().unwrap().description.is_null(), "DESCRIPTORS must end with null terminator");
+        assert!(input::CONTROLLER_INFO.0.last().unwrap().types.is_null(), "CONTROLLER_INFO must end with null terminator");
+    }
+
+    #[test]
+    fn cursor_speed_and_boost_options_parse_and_clamp() {
+        assert_eq!(parse_cursor_speed(None, 3, 1, 12), 3);
+        assert_eq!(parse_cursor_speed(Some("0"), 3, 1, 12), 1);
+        assert_eq!(parse_cursor_speed(Some("99"), 6, 1, 16), 16);
+        assert_eq!(parse_cursor_speed(Some(" 8 "), 6, 1, 16), 8);
+        assert_eq!(parse_boost_x10(Some("1.0")), 10);
+        assert_eq!(parse_boost_x10(Some("1.5")), 15);
+        assert_eq!(parse_boost_x10(Some("3.0")), 30);
+        assert_eq!(parse_boost_x10(None), 20);
+        assert_eq!(parse_crosshair(Some("auto")), CrosshairMode::Auto);
+        assert_eq!(parse_crosshair(Some("always")), CrosshairMode::Always);
+        assert_eq!(parse_crosshair(None), CrosshairMode::Off);
+    }
+
+    #[test]
+    fn region_option_overrides_filename_auto_detection() {
+        let m = Machine::new();
+        let usa = Path::new("Hotel Mario (USA).chd");
+        let unk = Path::new("hotel_mario.chd");
+        assert_eq!(resolve_video_mode(Some("pal"), Some(usa), &m), VideoMode::Pal);
+        assert_eq!(resolve_video_mode(Some("ntsc"), Some(unk), &m), VideoMode::Ntsc);
+        assert_eq!(resolve_video_mode(Some("auto"), Some(unk), &m), VideoMode::Pal);
+    }
+
+    #[test]
+    fn shared_nvram_seeds_new_games_and_hides_sram_in_shared_mode() {
+        let sys_dir = temp_dir("nvram_sys");
+        let save_dir = temp_dir("nvram_save");
+        let _ = save_dir;
+        let (primary, fallback) = resolve_shared_nvram_paths(&sys_dir, false);
+        let mut seed = vec![0u8; 8192];
+        seed[42] = 0x7E;
+        std::fs::write(&fallback, &seed).unwrap();
+
+        let mut m = Machine::new();
+        load_shared_nvram_into_machine(&mut m, &primary, &fallback);
+        assert_eq!(m.bus.nvram.ram[42], 0x7E);
+
+        m.bus.nvram.ram[43] = 0xA5;
+        persist_shared_nvram(Some(&primary), &mut m);
+        assert!(primary.is_file());
+        let saved = std::fs::read(&primary).unwrap();
+        assert_eq!(saved[43], 0xA5);
+
+        let _s = lock(&SERIAL);
+        {
+            let mut c = lock(&CORE);
+            c.machine = Some(m);
+            c.shared_nvram_mode = true;
+        }
+        assert!(retro_get_memory_data(RETRO_MEMORY_SAVE_RAM).is_null());
+        assert_eq!(retro_get_memory_size(RETRO_MEMORY_SAVE_RAM), 0);
+        {
+            let mut c = lock(&CORE);
+            c.machine = None;
+            c.shared_nvram_mode = false;
+        }
+        let _ = std::fs::remove_dir_all(&sys_dir);
+    }
+
+    #[test]
+    fn system_info_advertises_m3u_extension() {
+        let mut sys_info = unsafe { std::mem::zeroed::<retro_system_info>() };
+        unsafe { retro_get_system_info(&mut sys_info) };
+        let exts = unsafe { CStr::from_ptr(sys_info.valid_extensions) }.to_str().unwrap();
+        assert!(exts.split('|').any(|e| e == "m3u"), "expected m3u in valid_extensions: {}", exts);
+    }
+
+    #[test]
+    fn autoplay_option_and_savestate_backward_compatibility() {
+        let opt = OPTIONS
+            .0
+            .iter()
+            .take_while(|o| !o.key.is_null())
+            .find(|o| unsafe { CStr::from_ptr(o.key) } == OPT_AUTOPLAY)
+            .expect("OPT_AUTOPLAY missing from OPTIONS");
+        assert_eq!(unsafe { CStr::from_ptr(opt.default_value) }.to_str().unwrap(), "on");
+
+        let mut a = autoplay::Autoplay::new();
+        assert!(a.enabled);
+        a.reset();
+
+        // Older savestate with empty/truncated frontend section marks autoplay as already launched.
+        let mut r = Reader::new(&[]);
+        a.load_or_launched(&mut r);
+
+        // Save after reset preserves the unlaunched state across load_or_launched.
+        a.reset();
+        let mut buf = Vec::new();
+        a.save(&mut buf);
+        let mut a2 = autoplay::Autoplay::new();
+        let mut r2 = Reader::new(&buf);
+        a2.load_or_launched(&mut r2);
+        let m = Machine::new();
+        assert!(!a2.holds_pointer(&m), "no cdrom inserted -> holds_pointer is false");
+    }
+
+    #[test]
+    fn memory_descriptors_expose_cdi_ram_and_optional_dvc() {
+        let mut m = Machine::new();
+        let without_dvc = build_memory_descriptors(&mut m);
+        assert_eq!(without_dvc.len(), 2);
+        assert_eq!(without_dvc[0].start, 0x000000);
+        assert_eq!(without_dvc[0].len, 512 * 1024);
+        assert_eq!(without_dvc[0].ptr, m.bus.mcd212.plane_a.as_mut_ptr() as *mut c_void);
+        assert_eq!(without_dvc[0].select, 0);
+        assert_eq!(without_dvc[0].flags, RETRO_MEMDESC_SYSTEM_RAM | RETRO_MEMDESC_BIGENDIAN);
+        assert_eq!(without_dvc[1].start, 0x200000);
+        assert_eq!(without_dvc[1].len, 512 * 1024);
+        assert_eq!(without_dvc[1].ptr, m.bus.mcd212.plane_b.as_mut_ptr() as *mut c_void);
+
+        m.bus.dvc.rom = Some(Box::new([0u8; bios::DVC_ROM_SIZE]));
+        let with_dvc = build_memory_descriptors(&mut m);
+        assert_eq!(with_dvc.len(), 3);
+        assert_eq!(with_dvc[2].start, 0xD00000);
+        assert_eq!(with_dvc[2].len, 1024 * 1024);
+        assert_eq!(with_dvc[2].ptr, m.bus.dvc.ram1.as_mut_ptr() as *mut c_void);
+    }
+
+    #[test]
+    fn reset_preserves_ram_buffer_pointers_while_resetting_contents() {
+        let mut old = Machine::new();
+        old.bus.mcd212.plane_a[128] = 0xAA;
+        old.bus.mcd212.plane_b[256] = 0xBB;
+        old.bus.dvc.ram1[512] = 0xCC;
+        old.bus.nvram.ram[42] = 0x77;
+
+        let ptr_a = old.bus.mcd212.plane_a.as_ptr();
+        let ptr_b = old.bus.mcd212.plane_b.as_ptr();
+        let ptr_dvc = old.bus.dvc.ram1.as_ptr();
+
+        let mut fresh = Machine::new();
+        fresh.bus.mcd212.plane_a[128] = 0x11;
+        preserve_ram_buffers_on_reset(&mut fresh, &mut old);
+
+        assert_eq!(fresh.bus.mcd212.plane_a.as_ptr(), ptr_a);
+        assert_eq!(fresh.bus.mcd212.plane_b.as_ptr(), ptr_b);
+        assert_eq!(fresh.bus.dvc.ram1.as_ptr(), ptr_dvc);
+        assert_eq!(fresh.bus.mcd212.plane_a[128], 0x11);
+        assert_eq!(fresh.bus.mcd212.plane_b[256], 0x00);
+        assert_eq!(fresh.bus.dvc.ram1[512], 0x00);
+        assert_eq!(fresh.bus.nvram.ram[42], 0x77);
+    }
+
     #[cfg(unix)]
     extern "C" fn unguarded() {
         panic!("unguarded panic in extern \"C\"");
@@ -902,5 +1462,417 @@ mod tests {
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.signal(), Some(6), "expected SIGABRT, got {:?}", out.status);
         assert!(err.contains("panic in a function that cannot unwind"), "stderr: {}", err);
+    }
+}
+// Libretro's disc control interface and .m3u lists.
+// A game on several discs is handed over as an .m3u of its discs; the drive is
+// opened, a disc picked and the drive closed through the interface, and the
+// disc goes in through OpenCDi's own swap (CdiBus::change_disc, which tells
+// the slave the tray opened and a disc spun up, notify_disc_swapped).
+mod disc_control {
+    use super::*;
+
+    const RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE: c_uint = 13;
+    const RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION: c_uint = 57;
+    const RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE: c_uint = 58;
+
+    #[repr(C)]
+    struct DiskControl {
+        set_eject_state: unsafe extern "C" fn(bool) -> bool,
+        get_eject_state: unsafe extern "C" fn() -> bool,
+        get_image_index: unsafe extern "C" fn() -> c_uint,
+        set_image_index: unsafe extern "C" fn(c_uint) -> bool,
+        get_num_images: unsafe extern "C" fn() -> c_uint,
+        replace_image_index: unsafe extern "C" fn(c_uint, *const retro_game_info) -> bool,
+        add_image_index: unsafe extern "C" fn() -> bool,
+    }
+
+    #[repr(C)]
+    struct DiskControlExt {
+        base: DiskControl,
+        set_initial_image: unsafe extern "C" fn(c_uint, *const c_char) -> bool,
+        get_image_path: unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool,
+        get_image_label: unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool,
+    }
+
+    struct Discs {
+        paths: Vec<PathBuf>,
+        // The disc picked, and the one in the machine (differs while the tray is open).
+        index: usize,
+        inserted: usize,
+        ejected: bool,
+        initial: Option<(usize, String)>,
+    }
+
+    static DISCS: Mutex<Discs> = Mutex::new(Discs { paths: Vec::new(), index: 0, inserted: 0, ejected: false, initial: None });
+
+    const BASE: DiskControl = DiskControl {
+        set_eject_state,
+        get_eject_state,
+        get_image_index,
+        set_image_index,
+        get_num_images,
+        replace_image_index,
+        add_image_index,
+    };
+    static EXT: DiskControlExt = DiskControlExt { base: BASE, set_initial_image, get_image_path, get_image_label };
+    static PLAIN: DiskControl = BASE;
+
+    // Called from retro_set_environment.
+    pub fn register() {
+        let mut version: c_uint = 0;
+        // SAFETY: GET_DISK_CONTROL_INTERFACE_VERSION writes an `unsigned`.
+        let ext = unsafe { env_call(RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION, &mut version as *mut c_uint as *mut c_void) } && version >= 1;
+        // SAFETY: both read a static callback table during the call.
+        let ok = if ext {
+            unsafe { env_call(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE, &EXT as *const DiskControlExt as *mut c_void) }
+        } else {
+            unsafe { env_call(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, &PLAIN as *const DiskControl as *mut c_void) }
+        };
+        if !ok {
+            log(RETRO_LOG_WARN, "frontend has no disc control interface");
+        }
+    }
+
+    // The start disc the frontend asked for, taken by the load it was asked for.
+    pub fn take_initial() -> Option<(usize, String)> {
+        lock(&DISCS).initial.take()
+    }
+
+    fn is_m3u(p: &Path) -> bool {
+        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u"))
+    }
+
+    fn read_m3u(list: &Path) -> Result<Vec<PathBuf>, String> {
+        let text = std::fs::read_to_string(list).map_err(|e| format!("cannot read {}: {}", list.display(), e))?;
+        let dir = list.parent().map(Path::to_path_buf).unwrap_or_default();
+        let paths: Vec<PathBuf> = text
+            .lines()
+            .map(|l| l.trim().trim_start_matches('\u{feff}'))
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let p = PathBuf::from(l);
+                if p.is_absolute() { p } else { dir.join(p) }
+            })
+            .collect();
+        if paths.is_empty() {
+            return Err(format!("{} lists no disc", list.display()));
+        }
+        Ok(paths)
+    }
+
+    // The disc to boot: an .m3u's start disc, or the content itself. Called from load.
+    pub fn resolve(content: Option<PathBuf>, initial: Option<(usize, String)>) -> Result<Option<PathBuf>, String> {
+        let Some(content) = content else {
+            clear();
+            return Ok(None);
+        };
+        let paths = if is_m3u(&content) { read_m3u(&content)? } else { vec![content] };
+        let index = match initial {
+            Some((i, path)) if i < paths.len() && (path.is_empty() || paths[i] == Path::new(&path)) => i,
+            Some((i, path)) => {
+                log(RETRO_LOG_WARN, &format!("start disc {} ({}) is not in the list; starting on the first", i, path));
+                0
+            }
+            None => 0,
+        };
+        let disc = paths[index].clone();
+        log(RETRO_LOG_INFO, &format!("disc {} of {}: {}", index + 1, paths.len(), disc.display()));
+        let mut d = lock(&DISCS);
+        d.paths = paths;
+        d.index = index;
+        d.inserted = index;
+        d.ejected = false;
+        Ok(Some(disc))
+    }
+
+    // Called from unload: no list outlives its game.
+    pub fn clear() {
+        let mut d = lock(&DISCS);
+        d.paths.clear();
+        d.index = 0;
+        d.inserted = 0;
+        d.ejected = false;
+    }
+
+    unsafe extern "C" fn set_eject_state(ejected: bool) -> bool {
+        guard("set_eject_state", false, true, || {
+            let (path, index) = {
+                let mut d = lock(&DISCS);
+                if ejected || !d.ejected {
+                    d.ejected = ejected;
+                    return true;
+                }
+                d.ejected = false;
+                if d.index == d.inserted || d.index >= d.paths.len() {
+                    return true;
+                }
+                (d.paths[d.index].clone(), d.index)
+            };
+            let mut core = lock(&CORE);
+            let Some(m) = core.machine.as_mut() else { return false };
+            match m.bus.change_disc(&path) {
+                Ok(()) => {
+                    if let Some(spec) = core.spec.as_mut() {
+                        spec.disc = Some(path.clone());
+                    }
+                    lock(&DISCS).inserted = index;
+                    log(RETRO_LOG_INFO, &format!("disc {} in: {}", index + 1, path.display()));
+                    true
+                }
+                Err(e) => {
+                    log(RETRO_LOG_ERROR, &format!("cannot change to disc {}: {}", path.display(), e));
+                    false
+                }
+            }
+        })
+    }
+
+    unsafe extern "C" fn get_eject_state() -> bool {
+        guard("get_eject_state", false, false, || lock(&DISCS).ejected)
+    }
+
+    unsafe extern "C" fn get_image_index() -> c_uint {
+        guard("get_image_index", 0, false, || lock(&DISCS).index as c_uint)
+    }
+
+    // Only with the tray open; an index past the last is no disc.
+    unsafe extern "C" fn set_image_index(index: c_uint) -> bool {
+        guard("set_image_index", false, true, || {
+            let mut d = lock(&DISCS);
+            if !d.ejected {
+                return false;
+            }
+            d.index = index as usize;
+            true
+        })
+    }
+
+    unsafe extern "C" fn get_num_images() -> c_uint {
+        guard("get_num_images", 0, false, || lock(&DISCS).paths.len() as c_uint)
+    }
+
+    unsafe extern "C" fn replace_image_index(index: c_uint, info: *const retro_game_info) -> bool {
+        guard("replace_image_index", false, true, || {
+            let mut d = lock(&DISCS);
+            let i = index as usize;
+            if !d.ejected || i >= d.paths.len() {
+                return false;
+            }
+            // SAFETY: a null `info` removes the disc; otherwise the frontend's, valid for this call.
+            match unsafe { info.as_ref() } {
+                None => {
+                    d.paths.remove(i);
+                    if d.inserted > i {
+                        d.inserted -= 1;
+                    }
+                }
+                Some(g) if !g.path.is_null() => {
+                    // SAFETY: non-null NUL-terminated path string.
+                    d.paths[i] = PathBuf::from(unsafe { CStr::from_ptr(g.path) }.to_string_lossy().into_owned());
+                }
+                Some(_) => return false,
+            }
+            true
+        })
+    }
+
+    unsafe extern "C" fn add_image_index() -> bool {
+        guard("add_image_index", false, true, || {
+            let mut d = lock(&DISCS);
+            if !d.ejected {
+                return false;
+            }
+            d.paths.push(PathBuf::new());
+            true
+        })
+    }
+
+    unsafe extern "C" fn set_initial_image(index: c_uint, path: *const c_char) -> bool {
+        guard("set_initial_image", false, true, || {
+            // SAFETY: null or a NUL-terminated string valid for this call.
+            let p = if path.is_null() { String::new() } else { unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned() };
+            lock(&DISCS).initial = Some((index as usize, p));
+            true
+        })
+    }
+
+    fn copy_out(text: &str, out: *mut c_char, len: usize) -> bool {
+        if out.is_null() || len == 0 {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        let n = bytes.len().min(len - 1);
+        // SAFETY: the frontend's buffer of `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out, n);
+            *out.add(n) = 0;
+        }
+        true
+    }
+
+    unsafe extern "C" fn get_image_path(index: c_uint, out: *mut c_char, len: usize) -> bool {
+        guard("get_image_path", false, false, || {
+            let d = lock(&DISCS);
+            d.paths.get(index as usize).is_some_and(|p| copy_out(&p.to_string_lossy(), out, len))
+        })
+    }
+
+    unsafe extern "C" fn get_image_label(index: c_uint, out: *mut c_char, len: usize) -> bool {
+        guard("get_image_label", false, false, || {
+            let d = lock(&DISCS);
+            d.paths
+                .get(index as usize)
+                .and_then(|p| p.file_stem())
+                .is_some_and(|s| copy_out(&s.to_string_lossy(), out, len))
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn m3u_lists_discs_beside_it_and_skips_comments() {
+            let dir = std::env::temp_dir().join(format!("opencdi-m3u-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let abs = dir.join("abs").join("Game (Disc 2).chd");
+            let list = dir.join("Game.m3u");
+            let content = format!("\u{feff}# two discs\r\nGame (Disc 1).chd\r\n\r\n{}\r\n", abs.display());
+            std::fs::write(&list, content).unwrap();
+            let paths = read_m3u(&list).unwrap();
+            assert_eq!(paths, vec![dir.join("Game (Disc 1).chd"), abs]);
+            std::fs::write(&list, "# nothing\n").unwrap();
+            assert!(read_m3u(&list).is_err());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn resolve_eject_index_and_label_work_together() {
+            let dir = std::env::temp_dir().join(format!("opencdi-discctl-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let list = dir.join("Game.m3u");
+            std::fs::write(&list, "Disc One.chd\nDisc Two.chd\n").unwrap();
+
+            let chosen = resolve(Some(list), Some((1, String::new()))).unwrap().unwrap();
+            assert_eq!(chosen, dir.join("Disc Two.chd"));
+            assert_eq!(unsafe { get_num_images() }, 2);
+            assert_eq!(unsafe { get_image_index() }, 1);
+            assert!(!unsafe { get_eject_state() });
+
+            let mut buf = [0 as c_char; 64];
+            assert!(unsafe { get_image_label(0, buf.as_mut_ptr(), buf.len()) });
+            assert_eq!(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(), "Disc One");
+
+            // Switching index requires the tray to be open.
+            assert!(!unsafe { set_image_index(0) });
+            assert!(unsafe { set_eject_state(true) });
+            assert!(unsafe { set_image_index(0) });
+            assert_eq!(unsafe { get_image_index() }, 0);
+
+            clear();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+// PLAY CD-I clicked for the player, as the standalone OpenCDi does it (App::autoplay in
+// src/main.rs; src/bin/harness.rs and
+// examples/test_host.rs do the same). Once the Mono-I shell says it is ready,
+// the pointer goes to PLAY CD-I and presses it twice over four seconds, and the
+// player's input waits until the disc's own program runs in RAM or the shell
+// has closed. opencdi_autoplay off leaves the shell waiting, as --no-autoplay.
+mod autoplay {
+    use super::*;
+    use opencdi::bus::CdiBus;
+
+    #[derive(Clone)]
+    pub struct Autoplay {
+        pub enabled: bool,
+        frames: u64,
+        launched: bool,
+        ready: u32,
+    }
+    // In the state, as the program keeps it with its own, so a load never clicks again.
+    opencdi::impl_state!(Autoplay { frames, launched, ready } skip { enabled });
+
+    fn send_pointer(bus: &mut CdiBus, x: i32, y: i32, buttons: u8) {
+        match bus.mono4.as_deref_mut() {
+            Some(m4) => m4.ikat.update_pointer(x, y, buttons),
+            None => bus.slave.update_mouse(x, y, buttons),
+        }
+    }
+
+    impl Autoplay {
+        pub const fn new() -> Self {
+            Autoplay { enabled: true, frames: 0, launched: false, ready: 0 }
+        }
+
+        // Power on: the clicks may run again; the option stays.
+        pub fn reset(&mut self) {
+            *self = Autoplay { enabled: self.enabled, ..Autoplay::new() };
+        }
+
+        // The program's update_input stands aside on the same test.
+        pub fn holds_pointer(&self, m: &Machine) -> bool {
+            !self.launched && m.bus.cdrom.is_some() && m.bus.mono4.is_none() && self.enabled && self.ready < 240
+        }
+
+        // Once a frame, before input and run_frame. True on the frame the disc's program takes over.
+        pub fn step(&mut self, m: &mut Machine) -> bool {
+            let mut just_launched = false;
+            if m.bus.cdrom.is_some() && !self.launched {
+                let shell_state = if m.bus.dvc.is_fitted() {
+                    let s = m.bus.peek_long(0x00D08090u32.wrapping_add(0xFFFF9172)).unwrap_or(0);
+                    if s >= 2 { s } else { m.bus.peek_long(0x0000C000u32.wrapping_add(0xFFFF9172)).unwrap_or(0) }
+                } else {
+                    m.bus.peek_long(0x0000C000u32.wrapping_add(0xFFFF9172)).unwrap_or(0)
+                };
+                // The shell click targets the Mono-I shell; on the 490 the player clicks Play.
+                if shell_state >= 2 && m.bus.mono4.is_none() && self.enabled {
+                    if self.ready < 240 {
+                        self.ready += 1;
+                        let btn = match self.ready {
+                            1 | 50 | 150 | 200 => Some(0),
+                            26 | 176 => Some(1),
+                            _ => None,
+                        };
+                        if let Some(b) = btn {
+                            if b == 1 {
+                                log(RETRO_LOG_INFO, &format!("BIOS shell ready (state {}): clicking PLAY CD-I", shell_state));
+                            }
+                            send_pointer(&mut m.bus, 575, 335, b);
+                        }
+                    }
+                } else if self.ready > 0 {
+                    // The shell took the click and closed; never a second one.
+                    self.ready = 240;
+                }
+                // Not while the shell still says it is up: the one change from the
+                // program. With the video cartridge fitted the shell itself can be
+                // running in 0xD0xxxx as it comes up, and the program's test alone
+                // then ends the clicks before the first (seen on every second start
+                // of a game, its NVRAM saved).
+                let pc = m.cpu.pc;
+                if ((0x0001_0000..0x0030_0000).contains(&pc) || (0x00D0_0000..0x00E0_0000).contains(&pc)) && self.frames > 250 && shell_state < 2 {
+                    log(RETRO_LOG_INFO, &format!("disc program running in RAM (PC=0x{:06X}); the pointer is the player's", pc));
+                    self.launched = true;
+                    m.bus.slave.clear_unread_pointer_click();
+                    send_pointer(&mut m.bus, 384, 280, 0);
+                    just_launched = true;
+                }
+            }
+            self.frames += 1;
+            just_launched
+        }
+
+        // A state saved before this section existed was saved in a game: nothing is clicked into it.
+        pub fn load_or_launched(&mut self, r: &mut Reader) {
+            let mut a = self.clone();
+            match a.load(r) {
+                Ok(()) => *self = a,
+                Err(_) => self.launched = true,
+            }
+        }
     }
 }

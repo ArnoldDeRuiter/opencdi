@@ -177,6 +177,14 @@ impl CdiBus {
         }
     }
 
+    /// Initializes the active NVRAM/RTC (MK48T08 or Mono-IV DS1216) from host local wall clock.
+    pub fn seed_rtc_from_host(&mut self) {
+        self.nvram.seed_clock_from_host();
+        if let Some(m4) = self.mono4.as_deref_mut() {
+            m4.nvram.clock.seed_clock_from_host();
+        }
+    }
+
     #[inline(always)]
     pub fn add_ram_wait<const PATH: usize>(&mut self) {
         if self.emulate_wait_states {
@@ -449,7 +457,8 @@ impl CdiBus {
         let mcd_int = self.mcd212.int_line();
         self.scc_timer.int1_w(mcd_int);
         if line == 0 && self.dvc.is_fitted() {
-            self.dvc.vsync_hz = if self.mcd212.video_mode == crate::mcd212::VideoMode::Pal { 50.0 } else { 60.0 };
+            self.dvc.vsync_hz = crate::audio::frame_rate(self.mcd212.video_mode);
+            self.dvc.audio_buffered_hint = self.cdic.audio.mpeg.len();
             self.dvc.on_vsync();
         }
         self.cdic.audio.push_mpeg(&mut self.dvc.audio_out, self.dvc.audio_sample_rate);
@@ -459,6 +468,8 @@ impl CdiBus {
     #[inline(always)]
     pub fn render_scanline(&mut self, line: usize) {
         self.mcd212.render_line(line);
+        let mcd_int = self.mcd212.int_line();
+        self.scc_timer.int1_w(mcd_int);
     }
 
     pub fn perform_dvc_dma(&mut self) {
@@ -594,8 +605,8 @@ impl CdiBus {
             } else {
                 let b0 = self.read_byte(mem_addr as u32);
                 let b1 = self.read_byte((mem_addr + 1) as u32);
-                self.cdic.ram[dev_addr] = b0;
-                self.cdic.ram[(dev_addr + 1) % CDIC_RAM_SIZE] = b1;
+                self.cdic.write_ram_byte(dev_addr, b0);
+                self.cdic.write_ram_byte((dev_addr + 1) % CDIC_RAM_SIZE, b1);
             }
 
             device_index = (device_index + 2) % CDIC_RAM_SIZE;
@@ -996,7 +1007,7 @@ impl CdiBus {
         match addr {
 
             // CDIC RAM
-            0x300000..=0x303BFF => self.cdic.ram[(addr - 0x300000) as usize] = value,
+            0x300000..=0x303BFF => self.cdic.write_ram_byte((addr - 0x300000) as usize, value),
 
             // CDIC Registers
             0x303C00..=0x303FFF => {
@@ -1135,8 +1146,7 @@ impl CdiBus {
             }
             0x300000..=0x303BFE => {
                 let idx = (addr - 0x300000) as usize;
-                self.cdic.ram[idx] = (value >> 8) as u8;
-                self.cdic.ram[idx + 1] = value as u8;
+                self.cdic.write_ram_word(idx, value);
                 return;
             }
             0x303C00..=0x303FFF => {

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use log::info;
 
-use crate::frontend::{push_action, GuiAction, InputDeviceMode, InputProfile};
+use crate::frontend::{push_action, GamepadAction, GamepadButton, GuiAction, InputDeviceMode, InputProfile, KeyBindings, ScaleMode, ScanlinesMode};
 
 pub const ID_FILE_INSERT: usize = 1000;
 pub const ID_FILE_OPEN: usize = 1001;
@@ -30,21 +30,48 @@ pub const ID_MOUSE_SENS_50: usize = 1091;
 pub const ID_MOUSE_SENS_75: usize = 1092;
 pub const ID_MOUSE_SENS_100: usize = 1093;
 pub const ID_MOUSE_SENS_150: usize = 1094;
+pub const ID_PAD_SPEED_LOW: usize = 1095;
+pub const ID_PAD_SPEED_MEDIUM: usize = 1096;
+pub const ID_PAD_SPEED_HIGH: usize = 1097;
+pub const ID_CTRL_CROSSHAIR_OFF: usize = 1098;
+pub const ID_CTRL_CROSSHAIR_AUTO: usize = 1099;
+pub const ID_CTRL_CROSSHAIR_ALWAYS: usize = 1160;
 
 pub const ID_AUDIO_MUTE: usize = 1020;
 pub const ID_AUDIO_VOL_UP: usize = 1021;
 pub const ID_AUDIO_VOL_DOWN: usize = 1022;
+pub const ID_AUDIO_LATENCY_LOW: usize = 1023;
+pub const ID_AUDIO_LATENCY_NORMAL: usize = 1024;
+pub const ID_AUDIO_LATENCY_HIGH: usize = 1025;
+pub const ID_AUDIO_LATENCY_SAFE: usize = 1026;
+
+pub const ID_GAMEPAD_BTN1_BASE: usize = 1400;  // 1400..1412
+pub const ID_GAMEPAD_BTN2_BASE: usize = 1420;  // 1420..1432
+pub const ID_GAMEPAD_BTN12_BASE: usize = 1440; // 1440..1452
+pub const ID_GAMEPAD_SPEED_BASE: usize = 1460; // 1460..1472
 
 pub const ID_VIDEO_FULLSCREEN: usize = 1030;
 pub const ID_VIDEO_SCREENSHOT: usize = 1031;
 pub const ID_VIDEO_PAL: usize = 1032;
 pub const ID_VIDEO_NTSC: usize = 1033;
+pub const ID_VIDEO_EXCLUSIVE_FULLSCREEN: usize = 1034;
+pub const ID_VIDEO_DEINTERLACE: usize = 1035;
+pub const ID_VIDEO_SCALE_FIT_WINDOW: usize = 1036;
+pub const ID_VIDEO_SCALE_FIT_HEIGHT: usize = 1037;
+pub const ID_VIDEO_SCALE_INTEGER: usize = 1038;
+pub const ID_VIDEO_SCANLINES_OFF: usize = 1045;
+pub const ID_VIDEO_SCANLINES_LIGHT: usize = 1046;
+pub const ID_VIDEO_SCANLINES_MEDIUM: usize = 1047;
+pub const ID_VIDEO_SCANLINES_STRONG: usize = 1048;
 pub const ID_EMU_WAITSTATES: usize = 1050;
 pub const ID_EMU_DVC: usize = 1051;
+pub const ID_EMU_AUTO_BOOT: usize = 1052;
 
 pub const ID_HELP_CONTROLS: usize = 1040;
 pub const ID_HELP_ABOUT: usize = 1041;
 pub const ID_HELP_FEEDBACK: usize = 1042;
+pub const ID_HELP_CHECK_UPDATES: usize = 1043;
+pub const ID_HELP_AUTO_UPDATE: usize = 1044;
 pub const ID_FILE_CLEAR_NVRAM: usize = 1005;
 
 pub const ID_STATE_QUICK_SAVE: usize = 1070;
@@ -485,6 +512,198 @@ pub fn update_dvc_menu(fitted: bool) {
     }
 }
 
+pub fn update_pad_speed_menu(speed: crate::input_script::PadSpeed) {
+    unsafe {
+        if !MENU_HANDLE.is_null() {
+            for (id, target) in [
+                (ID_PAD_SPEED_LOW, crate::input_script::PadSpeed::Low),
+                (ID_PAD_SPEED_MEDIUM, crate::input_script::PadSpeed::Medium),
+                (ID_PAD_SPEED_HIGH, crate::input_script::PadSpeed::High),
+            ] {
+                CheckMenuItem(
+                    MENU_HANDLE,
+                    id as u32,
+                    MF_BYCOMMAND | if speed == target { MF_CHECKED } else { MF_UNCHECKED },
+                );
+            }
+            if !OWNER_HWND.is_null() {
+                DrawMenuBar(OWNER_HWND);
+            }
+        }
+    }
+}
+
+pub fn update_audio_latency_menu(latency: crate::audio::AudioLatency) {
+    unsafe {
+        if !MENU_HANDLE.is_null() {
+            for (id, target) in [
+                (ID_AUDIO_LATENCY_LOW, crate::audio::AudioLatency::Low),
+                (ID_AUDIO_LATENCY_NORMAL, crate::audio::AudioLatency::Normal),
+                (ID_AUDIO_LATENCY_HIGH, crate::audio::AudioLatency::High),
+                (ID_AUDIO_LATENCY_SAFE, crate::audio::AudioLatency::Safe),
+            ] {
+                CheckMenuItem(
+                    MENU_HANDLE,
+                    id as u32,
+                    MF_BYCOMMAND | if latency == target { MF_CHECKED } else { MF_UNCHECKED },
+                );
+            }
+            if !OWNER_HWND.is_null() {
+                DrawMenuBar(OWNER_HWND);
+            }
+        }
+    }
+}
+
+pub fn update_gamepad_mapping_menu(bindings: &KeyBindings) {
+    unsafe {
+        if !MENU_HANDLE.is_null() {
+            for (base, active) in [
+                (ID_GAMEPAD_BTN1_BASE, bindings.pad_btn1),
+                (ID_GAMEPAD_BTN2_BASE, bindings.pad_btn2),
+                (ID_GAMEPAD_BTN12_BASE, bindings.pad_btn12),
+                (ID_GAMEPAD_SPEED_BASE, bindings.pad_speed_btn),
+            ] {
+                for (i, &btn) in GamepadButton::ALL.iter().enumerate() {
+                    CheckMenuItem(
+                        MENU_HANDLE,
+                        (base + i) as u32,
+                        MF_BYCOMMAND | if btn == active { MF_CHECKED } else { MF_UNCHECKED },
+                    );
+                }
+            }
+            if !OWNER_HWND.is_null() {
+                DrawMenuBar(OWNER_HWND);
+            }
+        }
+    }
+}
+
+pub fn update_exclusive_fullscreen_menu(enabled: bool) {
+    unsafe {
+        if !MENU_HANDLE.is_null() {
+            CheckMenuItem(
+                MENU_HANDLE,
+                ID_VIDEO_EXCLUSIVE_FULLSCREEN as u32,
+                MF_BYCOMMAND | if enabled { MF_CHECKED } else { MF_UNCHECKED },
+            );
+            if !OWNER_HWND.is_null() {
+                DrawMenuBar(OWNER_HWND);
+            }
+        }
+    }
+}
+
+pub fn update_deinterlace_menu(enabled: bool) {
+    unsafe {
+        if !MENU_HANDLE.is_null() {
+            CheckMenuItem(
+                MENU_HANDLE,
+                ID_VIDEO_DEINTERLACE as u32,
+                MF_BYCOMMAND | if enabled { MF_CHECKED } else { MF_UNCHECKED },
+            );
+            if !OWNER_HWND.is_null() {
+                DrawMenuBar(OWNER_HWND);
+            }
+        }
+    }
+}
+
+pub fn update_scale_mode_menu(mode: ScaleMode) {
+    unsafe {
+        if !MENU_HANDLE.is_null() {
+            for (id, target) in [
+                (ID_VIDEO_SCALE_FIT_WINDOW, ScaleMode::FitWindow),
+                (ID_VIDEO_SCALE_FIT_HEIGHT, ScaleMode::FitHeight),
+                (ID_VIDEO_SCALE_INTEGER, ScaleMode::Integer),
+            ] {
+                CheckMenuItem(
+                    MENU_HANDLE,
+                    id as u32,
+                    MF_BYCOMMAND | if mode == target { MF_CHECKED } else { MF_UNCHECKED },
+                );
+            }
+            if !OWNER_HWND.is_null() {
+                DrawMenuBar(OWNER_HWND);
+            }
+        }
+    }
+}
+
+pub fn update_scanlines_menu(mode: ScanlinesMode) {
+    unsafe {
+        if !MENU_HANDLE.is_null() {
+            for (id, target) in [
+                (ID_VIDEO_SCANLINES_OFF, ScanlinesMode::Off),
+                (ID_VIDEO_SCANLINES_LIGHT, ScanlinesMode::Light),
+                (ID_VIDEO_SCANLINES_MEDIUM, ScanlinesMode::Medium),
+                (ID_VIDEO_SCANLINES_STRONG, ScanlinesMode::Strong),
+            ] {
+                CheckMenuItem(
+                    MENU_HANDLE,
+                    id as u32,
+                    MF_BYCOMMAND | if mode == target { MF_CHECKED } else { MF_UNCHECKED },
+                );
+            }
+            if !OWNER_HWND.is_null() {
+                DrawMenuBar(OWNER_HWND);
+            }
+        }
+    }
+}
+
+pub fn update_auto_boot_menu(enabled: bool) {
+    unsafe {
+        if !MENU_HANDLE.is_null() {
+            CheckMenuItem(
+                MENU_HANDLE,
+                ID_EMU_AUTO_BOOT as u32,
+                MF_BYCOMMAND | if enabled { MF_CHECKED } else { MF_UNCHECKED },
+            );
+            if !OWNER_HWND.is_null() {
+                DrawMenuBar(OWNER_HWND);
+            }
+        }
+    }
+}
+
+pub fn update_auto_update_menu(enabled: bool) {
+    unsafe {
+        if !MENU_HANDLE.is_null() {
+            CheckMenuItem(
+                MENU_HANDLE,
+                ID_HELP_AUTO_UPDATE as u32,
+                MF_BYCOMMAND | if enabled { MF_CHECKED } else { MF_UNCHECKED },
+            );
+            if !OWNER_HWND.is_null() {
+                DrawMenuBar(OWNER_HWND);
+            }
+        }
+    }
+}
+
+pub fn update_crosshair_menu(mode: crate::mcd212::CrosshairMode) {
+    use crate::mcd212::CrosshairMode;
+    unsafe {
+        if !MENU_HANDLE.is_null() {
+            for (id, target) in [
+                (ID_CTRL_CROSSHAIR_OFF, CrosshairMode::Off),
+                (ID_CTRL_CROSSHAIR_AUTO, CrosshairMode::Auto),
+                (ID_CTRL_CROSSHAIR_ALWAYS, CrosshairMode::Always),
+            ] {
+                CheckMenuItem(
+                    MENU_HANDLE,
+                    id as u32,
+                    MF_BYCOMMAND | if mode == target { MF_CHECKED } else { MF_UNCHECKED },
+                );
+            }
+            if !OWNER_HWND.is_null() {
+                DrawMenuBar(OWNER_HWND);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn custom_wndproc(
     hwnd: *mut std::ffi::c_void,
     msg: u32,
@@ -647,6 +866,30 @@ unsafe extern "system" fn custom_wndproc(
                 push_action(GuiAction::SetMouseSensitivity(1.50));
                 return 0;
             }
+            ID_PAD_SPEED_LOW => {
+                push_action(GuiAction::SetPadSpeed(crate::input_script::PadSpeed::Low));
+                return 0;
+            }
+            ID_PAD_SPEED_MEDIUM => {
+                push_action(GuiAction::SetPadSpeed(crate::input_script::PadSpeed::Medium));
+                return 0;
+            }
+            ID_PAD_SPEED_HIGH => {
+                push_action(GuiAction::SetPadSpeed(crate::input_script::PadSpeed::High));
+                return 0;
+            }
+            ID_CTRL_CROSSHAIR_OFF => {
+                push_action(GuiAction::SetCrosshair(crate::mcd212::CrosshairMode::Off));
+                return 0;
+            }
+            ID_CTRL_CROSSHAIR_AUTO => {
+                push_action(GuiAction::SetCrosshair(crate::mcd212::CrosshairMode::Auto));
+                return 0;
+            }
+            ID_CTRL_CROSSHAIR_ALWAYS => {
+                push_action(GuiAction::SetCrosshair(crate::mcd212::CrosshairMode::Always));
+                return 0;
+            }
             ID_CONTROLS_EDIT_INI => {
                 let _ = std::process::Command::new("notepad.exe").arg("opencdi_controls.ini").spawn();
                 push_action(GuiAction::SetProfile(InputProfile::Custom));
@@ -676,8 +919,76 @@ unsafe extern "system" fn custom_wndproc(
                 push_action(GuiAction::VolumeDown);
                 return 0;
             }
+            ID_AUDIO_LATENCY_LOW => {
+                push_action(GuiAction::SetAudioLatency(crate::audio::AudioLatency::Low));
+                return 0;
+            }
+            ID_AUDIO_LATENCY_NORMAL => {
+                push_action(GuiAction::SetAudioLatency(crate::audio::AudioLatency::Normal));
+                return 0;
+            }
+            ID_AUDIO_LATENCY_HIGH => {
+                push_action(GuiAction::SetAudioLatency(crate::audio::AudioLatency::High));
+                return 0;
+            }
+            ID_AUDIO_LATENCY_SAFE => {
+                push_action(GuiAction::SetAudioLatency(crate::audio::AudioLatency::Safe));
+                return 0;
+            }
+            id if (ID_GAMEPAD_BTN1_BASE..ID_GAMEPAD_BTN1_BASE + GamepadButton::ALL.len()).contains(&id) => {
+                push_action(GuiAction::SetGamepadButton(GamepadAction::Btn1, GamepadButton::ALL[id - ID_GAMEPAD_BTN1_BASE]));
+                return 0;
+            }
+            id if (ID_GAMEPAD_BTN2_BASE..ID_GAMEPAD_BTN2_BASE + GamepadButton::ALL.len()).contains(&id) => {
+                push_action(GuiAction::SetGamepadButton(GamepadAction::Btn2, GamepadButton::ALL[id - ID_GAMEPAD_BTN2_BASE]));
+                return 0;
+            }
+            id if (ID_GAMEPAD_BTN12_BASE..ID_GAMEPAD_BTN12_BASE + GamepadButton::ALL.len()).contains(&id) => {
+                push_action(GuiAction::SetGamepadButton(GamepadAction::Btn12, GamepadButton::ALL[id - ID_GAMEPAD_BTN12_BASE]));
+                return 0;
+            }
+            id if (ID_GAMEPAD_SPEED_BASE..ID_GAMEPAD_SPEED_BASE + GamepadButton::ALL.len()).contains(&id) => {
+                push_action(GuiAction::SetGamepadButton(GamepadAction::SpeedSwitch, GamepadButton::ALL[id - ID_GAMEPAD_SPEED_BASE]));
+                return 0;
+            }
             ID_VIDEO_FULLSCREEN => {
                 push_action(GuiAction::ToggleFullscreen);
+                return 0;
+            }
+            ID_VIDEO_EXCLUSIVE_FULLSCREEN => {
+                push_action(GuiAction::ToggleExclusiveFullscreen);
+                return 0;
+            }
+            ID_VIDEO_DEINTERLACE => {
+                push_action(GuiAction::ToggleDeinterlace);
+                return 0;
+            }
+            ID_VIDEO_SCALE_FIT_WINDOW => {
+                push_action(GuiAction::SetScaleMode(ScaleMode::FitWindow));
+                return 0;
+            }
+            ID_VIDEO_SCALE_FIT_HEIGHT => {
+                push_action(GuiAction::SetScaleMode(ScaleMode::FitHeight));
+                return 0;
+            }
+            ID_VIDEO_SCALE_INTEGER => {
+                push_action(GuiAction::SetScaleMode(ScaleMode::Integer));
+                return 0;
+            }
+            ID_VIDEO_SCANLINES_OFF => {
+                push_action(GuiAction::SetScanlines(ScanlinesMode::Off));
+                return 0;
+            }
+            ID_VIDEO_SCANLINES_LIGHT => {
+                push_action(GuiAction::SetScanlines(ScanlinesMode::Light));
+                return 0;
+            }
+            ID_VIDEO_SCANLINES_MEDIUM => {
+                push_action(GuiAction::SetScanlines(ScanlinesMode::Medium));
+                return 0;
+            }
+            ID_VIDEO_SCANLINES_STRONG => {
+                push_action(GuiAction::SetScanlines(ScanlinesMode::Strong));
                 return 0;
             }
             ID_VIDEO_SCREENSHOT => {
@@ -698,6 +1009,10 @@ unsafe extern "system" fn custom_wndproc(
             }
             ID_EMU_DVC => {
                 push_action(GuiAction::ToggleDvc);
+                return 0;
+            }
+            ID_EMU_AUTO_BOOT => {
+                push_action(GuiAction::ToggleAutoBoot);
                 return 0;
             }
             ID_HELP_CONTROLS => {
@@ -724,6 +1039,14 @@ unsafe extern "system" fn custom_wndproc(
             }
             ID_HELP_ABOUT => {
                 modal(hwnd, || show_about_dialog(hwnd));
+                return 0;
+            }
+            ID_HELP_CHECK_UPDATES => {
+                push_action(GuiAction::CheckForUpdates);
+                return 0;
+            }
+            ID_HELP_AUTO_UPDATE => {
+                push_action(GuiAction::ToggleAutoUpdate);
                 return 0;
             }
             _ => {}
@@ -786,6 +1109,7 @@ pub fn attach_gui_menu(
         AppendMenuW(file_menu, MF_POPUP, recent_menu as usize, to_wide("Recent Disc Images").as_ptr());
 
         AppendMenuW(file_menu, MF_STRING, ID_FILE_EJECT, to_wide("Eject Disc").as_ptr());
+        AppendMenuW(file_menu, MF_STRING | MF_CHECKED, ID_EMU_AUTO_BOOT, to_wide("Auto-boot Disc from BIOS").as_ptr());
 
         // Submenu: System BIOS
         AppendMenuW(file_menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -836,24 +1160,15 @@ pub fn attach_gui_menu(
         }
 
         AppendMenuW(file_menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(file_menu, MF_STRING, ID_STATE_QUICK_SAVE, to_wide("Quick Save State (Slot 1)\tF6").as_ptr());
-        AppendMenuW(file_menu, MF_STRING, ID_STATE_QUICK_LOAD, to_wide("Quick Load State (Slot 1)\tF7").as_ptr());
+        AppendMenuW(file_menu, MF_STRING, ID_STATE_QUICK_SAVE, to_wide("Quick Save State (Current Slot)\tF2").as_ptr());
+        AppendMenuW(file_menu, MF_STRING, ID_STATE_QUICK_LOAD, to_wide("Quick Load State (Current Slot)\tF4").as_ptr());
 
         let save_state_menu = CreatePopupMenu();
         let load_state_menu = CreatePopupMenu();
         for slot in 1..=5 {
-            let save_label = if slot == 1 {
-                format!("Slot &{} (Quick Save)\tF6", slot)
-            } else {
-                format!("Slot &{}", slot)
-            };
-            let load_label = if slot == 1 {
-                format!("Slot &{} (Quick Load)\tF7", slot)
-            } else {
-                format!("Slot &{}", slot)
-            };
-            AppendMenuW(save_state_menu, MF_STRING, ID_STATE_SAVE_BASE + (slot - 1), to_wide(&save_label).as_ptr());
-            AppendMenuW(load_state_menu, MF_STRING, ID_STATE_LOAD_BASE + (slot - 1), to_wide(&load_label).as_ptr());
+            let label = format!("Slot &{}", slot);
+            AppendMenuW(save_state_menu, MF_STRING, ID_STATE_SAVE_BASE + (slot - 1), to_wide(&label).as_ptr());
+            AppendMenuW(load_state_menu, MF_STRING, ID_STATE_LOAD_BASE + (slot - 1), to_wide(&label).as_ptr());
         }
         AppendMenuW(file_menu, MF_POPUP, save_state_menu as usize, to_wide("Save State to Slot").as_ptr());
         AppendMenuW(file_menu, MF_POPUP, load_state_menu as usize, to_wide("Load State from Slot").as_ptr());
@@ -873,6 +1188,12 @@ pub fn attach_gui_menu(
         AppendMenuW(device_menu, MF_STRING, ID_INPUT_DEVICE_MOUSE, to_wide("Philips CD-i Mouse (Host Cursor)\tF9").as_ptr());
         AppendMenuW(controls_menu, MF_POPUP, device_menu as usize, to_wide("Input Device (Exclusive)").as_ptr());
 
+        let crosshair_menu = CreatePopupMenu();
+        AppendMenuW(crosshair_menu, MF_STRING | MF_CHECKED, ID_CTRL_CROSSHAIR_OFF, to_wide("Off\tF3").as_ptr());
+        AppendMenuW(crosshair_menu, MF_STRING, ID_CTRL_CROSSHAIR_AUTO, to_wide("Auto (When Game Hides Cursor)\tF3").as_ptr());
+        AppendMenuW(crosshair_menu, MF_STRING, ID_CTRL_CROSSHAIR_ALWAYS, to_wide("Always Visible\tF3").as_ptr());
+        AppendMenuW(controls_menu, MF_POPUP, crosshair_menu as usize, to_wide("Lightgun Crosshair (F3)").as_ptr());
+
         let sens_menu = CreatePopupMenu();
         AppendMenuW(sens_menu, MF_STRING, ID_MOUSE_SENS_25, to_wide("Very Low (25%)").as_ptr());
         AppendMenuW(sens_menu, MF_STRING, ID_MOUSE_SENS_50, to_wide("Low (50% - Recommended)").as_ptr());
@@ -880,6 +1201,27 @@ pub fn attach_gui_menu(
         AppendMenuW(sens_menu, MF_STRING, ID_MOUSE_SENS_100, to_wide("Normal (100% Raw)").as_ptr());
         AppendMenuW(sens_menu, MF_STRING, ID_MOUSE_SENS_150, to_wide("High (150%)").as_ptr());
         AppendMenuW(controls_menu, MF_POPUP, sens_menu as usize, to_wide("Mouse Sensitivity").as_ptr());
+
+        let pad_speed_menu = CreatePopupMenu();
+        AppendMenuW(pad_speed_menu, MF_STRING, ID_PAD_SPEED_LOW, to_wide("Speed 1/3 — Slow (Precise)\tTab / L1").as_ptr());
+        AppendMenuW(pad_speed_menu, MF_STRING | MF_CHECKED, ID_PAD_SPEED_MEDIUM, to_wide("Speed 2/3 — Medium (Default)\tTab / L1").as_ptr());
+        AppendMenuW(pad_speed_menu, MF_STRING, ID_PAD_SPEED_HIGH, to_wide("Speed 3/3 — Fast\tTab / L1").as_ptr());
+        AppendMenuW(controls_menu, MF_POPUP, pad_speed_menu as usize, to_wide("CD-i Gamepad Speed (22ER9021)").as_ptr());
+
+        let pad_map_menu = CreatePopupMenu();
+        for (title, base) in [
+            ("CD-i Button 1", ID_GAMEPAD_BTN1_BASE),
+            ("CD-i Button 2", ID_GAMEPAD_BTN2_BASE),
+            ("CD-i Button 1+2 (Combined)", ID_GAMEPAD_BTN12_BASE),
+            ("CD-i Pad Speed Switch (1/2/3)", ID_GAMEPAD_SPEED_BASE),
+        ] {
+            let sub = CreatePopupMenu();
+            for (i, &btn) in GamepadButton::ALL.iter().enumerate() {
+                AppendMenuW(sub, MF_STRING, base + i, to_wide(btn.label()).as_ptr());
+            }
+            AppendMenuW(pad_map_menu, MF_POPUP, sub as usize, to_wide(title).as_ptr());
+        }
+        AppendMenuW(controls_menu, MF_POPUP, pad_map_menu as usize, to_wide("Gamepad Button Mapping").as_ptr());
         AppendMenuW(controls_menu, MF_SEPARATOR, 0, std::ptr::null());
 
         AppendMenuW(controls_menu, MF_STRING, ID_PROFILE_STANDARD, to_wide("Key Profile: Standard (Arrow Keys + Z / X)").as_ptr());
@@ -899,11 +1241,31 @@ pub fn attach_gui_menu(
         AppendMenuW(audio_menu, MF_STRING, ID_AUDIO_MUTE, to_wide("Mute / Unmute Audio\tM").as_ptr());
         AppendMenuW(audio_menu, MF_STRING, ID_AUDIO_VOL_UP, to_wide("Volume Up (+)\t+").as_ptr());
         AppendMenuW(audio_menu, MF_STRING, ID_AUDIO_VOL_DOWN, to_wide("Volume Down (-)\t-").as_ptr());
+        AppendMenuW(audio_menu, MF_SEPARATOR, 0, std::ptr::null());
+        let latency_menu = CreatePopupMenu();
+        AppendMenuW(latency_menu, MF_STRING, ID_AUDIO_LATENCY_LOW, to_wide("Low (~32 ms — Tightest SFX)").as_ptr());
+        AppendMenuW(latency_menu, MF_STRING | MF_CHECKED, ID_AUDIO_LATENCY_NORMAL, to_wide("Normal (~46 ms — Default)").as_ptr());
+        AppendMenuW(latency_menu, MF_STRING, ID_AUDIO_LATENCY_HIGH, to_wide("High (~93 ms)").as_ptr());
+        AppendMenuW(latency_menu, MF_STRING, ID_AUDIO_LATENCY_SAFE, to_wide("Safe (~186 ms — Maximum Buffer)").as_ptr());
+        AppendMenuW(audio_menu, MF_POPUP, latency_menu as usize, to_wide("Audio Latency (Buffer)").as_ptr());
         AppendMenuW(main_menu, MF_POPUP, audio_menu as usize, to_wide("Audio").as_ptr());
 
         // 4. Video Menu
         let video_menu = CreatePopupMenu();
         AppendMenuW(video_menu, MF_STRING, ID_VIDEO_FULLSCREEN, to_wide("Fullscreen\tF11 / Alt+Enter").as_ptr());
+        AppendMenuW(video_menu, MF_STRING, ID_VIDEO_EXCLUSIVE_FULLSCREEN, to_wide("Exclusive Fullscreen (Lower Latency)").as_ptr());
+        AppendMenuW(video_menu, MF_STRING, ID_VIDEO_DEINTERLACE, to_wide("De-interlacing (Motion-Adaptive FMV)").as_ptr());
+        let scanlines_menu = CreatePopupMenu();
+        AppendMenuW(scanlines_menu, MF_STRING | MF_CHECKED, ID_VIDEO_SCANLINES_OFF, to_wide(ScanlinesMode::Off.label()).as_ptr());
+        AppendMenuW(scanlines_menu, MF_STRING, ID_VIDEO_SCANLINES_LIGHT, to_wide(ScanlinesMode::Light.label()).as_ptr());
+        AppendMenuW(scanlines_menu, MF_STRING, ID_VIDEO_SCANLINES_MEDIUM, to_wide(ScanlinesMode::Medium.label()).as_ptr());
+        AppendMenuW(scanlines_menu, MF_STRING, ID_VIDEO_SCANLINES_STRONG, to_wide(ScanlinesMode::Strong.label()).as_ptr());
+        AppendMenuW(video_menu, MF_POPUP, scanlines_menu as usize, to_wide("CRT Scanlines").as_ptr());
+        let scale_menu = CreatePopupMenu();
+        AppendMenuW(scale_menu, MF_STRING | MF_CHECKED, ID_VIDEO_SCALE_FIT_WINDOW, to_wide(ScaleMode::FitWindow.label()).as_ptr());
+        AppendMenuW(scale_menu, MF_STRING, ID_VIDEO_SCALE_FIT_HEIGHT, to_wide(ScaleMode::FitHeight.label()).as_ptr());
+        AppendMenuW(scale_menu, MF_STRING, ID_VIDEO_SCALE_INTEGER, to_wide(ScaleMode::Integer.label()).as_ptr());
+        AppendMenuW(video_menu, MF_POPUP, scale_menu as usize, to_wide("Display Scaling").as_ptr());
         AppendMenuW(video_menu, MF_STRING, ID_VIDEO_SCREENSHOT, to_wide("Save Screenshot (PNG)\tF12").as_ptr());
         AppendMenuW(video_menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(video_menu, MF_STRING, ID_VIDEO_PAL, to_wide("PAL (50 Hz) [CD-i 220 Standard]").as_ptr());
@@ -916,6 +1278,10 @@ pub fn attach_gui_menu(
         // 5. Help Menu
         let help_menu = CreatePopupMenu();
         AppendMenuW(help_menu, MF_STRING, ID_HELP_CONTROLS, to_wide("Controls Guide...").as_ptr());
+        AppendMenuW(help_menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(help_menu, MF_STRING, ID_HELP_CHECK_UPDATES, to_wide("Check for Updates...").as_ptr());
+        AppendMenuW(help_menu, MF_STRING | MF_CHECKED, ID_HELP_AUTO_UPDATE, to_wide("Auto-Update on Startup").as_ptr());
+        AppendMenuW(help_menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(help_menu, MF_STRING, ID_HELP_ABOUT, to_wide("About OpenCDi...").as_ptr());
         AppendMenuW(main_menu, MF_POPUP, help_menu as usize, to_wide("Help").as_ptr());
 
@@ -1003,34 +1369,42 @@ pub fn show_controls_dialog(owner: *mut std::ffi::c_void) {
         1. STANDARD PROFILE (Default):\n\
            • Directional Movement / D-Pad: Arrow Keys\n\
            • Button 1 (Action / Confirm): [Z]\n\
-           • Button 2 (Jump / Action 2): [X]\n\n\
+           • Button 2 (Jump / Action 2): [X]\n\
+           • Button 1+2 (Combined / Button 3): [C]\n\n\
         2. WASD PROFILE (PC Style):\n\
            • Movement: [W] [A] [S] [D]\n\
-           • Button 1: [J]  |  Button 2: [K]\n\n\
+           • Button 1: [J]  |  Button 2: [K]  |  Button 1+2: [U]\n\n\
         3. NUMPAD PROFILE:\n\
            • Movement: [8] [4] [6] [2]\n\
-           • Button 1: [1]  |  Button 2: [0]\n\n\
+           • Button 1: [1]  |  Button 2: [0]  |  Button 1+2: [3]\n\n\
         4. CUSTOM PROFILE:\n\
            • Configurable via 'Controls -> Edit Controls in Notepad...'\n\
-           • Map any key (e.g. Space, Enter, Shift, etc.) in opencdi_controls.ini\n\n\
+           • Map any key (up/down/left/right/btn1/btn2/btn12) or gamepad button in opencdi_controls.ini\n\n\
         MOUSE & TOUCH:\n\
            • Move host mouse to move the on-screen pointer or cursor.\n\
            • Left Click = Button 1 (also locks / captures mouse if released).\n\
            • Right Click = Button 2\n\
            • Middle Click: Lock / release host mouse cursor to/from the window.\n\
            • Controls -> Mouse Sensitivity: adjust speed multiplier (25% - 150%).\n\n\
-        USB GAMEPAD / XBOX / PLAYSTATION:\n\
+        LIGHTGUN GAMES (MAD DOG MCCREE / MAD DOG II):\n\
+           • Select Mouse mode (F9) and press F3 to cycle the Lightgun Crosshair overlay (Off / Auto / Always).\n\
+           • When calibrating a Lightgun ('GUN' controller), shoot the 4 targets in order:\n\
+             Bottom-Right -> Top-Left -> Bottom-Right -> Top-Left.\n\n\
+        USB GAMEPAD / XBOX / PLAYSTATION (Remappable via Controls -> Gamepad Button Mapping):\n\
            • D-Pad or Left Analog Stick = Movement\n\
-           • Button A / Cross = Button 1\n\
-           • Button B / Circle / X = Button 2\n\
-           • Start Button = Action / Pause\n\n\
+           • Default Button 1 = A / Cross (South)\n\
+           • Default Button 2 = B / Circle (East)\n\
+           • Default Button 1+2 (Combined) = X / Square (West)\n\
+           • Default Pad Speed Switch = L1 / LB (cycles 3-level CD-i Gamepad speed)\n\n\
         KEYBOARD SHORTCUTS:\n\
-           • F11 or Alt+Enter: Fullscreen\n\
+           • F11 or Alt+Enter: Fullscreen (Borderless default, Exclusive optional in Video menu)\n\
+           • F3: Cycle Lightgun Crosshair overlay (Off / Auto / Always)\n\
+           • Tab: Cycle 3-Level CD-i Gamepad Speed (1 Slow / 2 Medium / 3 Fast)\n\
            • F5 or H: Restart console (Reset)\n\
-           • F6: Quick Save State (Slot 1)  |  F7: Quick Load State (Slot 1)\n\
+           • F2 / F4: Quick Save / Quick Load state (current slot)\n\
+           • F6 / F7: Previous / Next save state slot (0 - 999)\n\
            • F9: Switch Active Input Device (Gamepad <-> Mouse)\n\
            • P: Pause  |  Space (hold): Fast-forward\n\
-           • F2 / F4: Save / Load state  |  F6: Quick Save  |  F7: Quick Load\n\
            • F8: Screenshot (BMP)  |  F12: Screenshot (PNG)\n\
            • Ctrl+I: Insert disc  |  Ctrl+O: Open disc image and restart\n\
            • M: Mute / Unmute audio  |  + / - : Adjust volume\n\
@@ -1055,14 +1429,15 @@ pub fn show_disc_error(owner: *mut std::ffi::c_void, text: &str) {
 pub fn show_about_dialog(owner: *mut std::ffi::c_void) {
     let text = to_wide(
         "OpenCDi - Philips CD-i Emulator\n\
-        Version: 0.3.0 (High Performance Edition)\n\
+        Version: 0.4.5 (High Performance Edition)\n\
         GitHub: https://github.com/sigsantilio/opencdi\n\n\
         Project Lead & Maintainer:\n\
         • Gianluca \"sigsantilio\"\n\n\
         Core Contributors:\n\
-        • ArnoldDeRuiter (Libretro core, Mono-IV, Savestates)\n\
-        • OpenCDi Community\n\n\
-        Built with Rust, winit & softbuffer\n\n\
+        • ArnoldDeRuiter (Libretro core, Mono-IV, Savestates, macOS standalone)\n\
+        • whatever-industries (macOS app, motion-adaptive de-interlacer, CD-i hardware research)\n\
+        • OpenCDi Community & Testers\n\n\
+        Built with Rust, winit, Win32 OpenGL & softbuffer\n\n\
         Key Emulation Features:\n\
         • Philips SCC68070 Microprocessor & OS-9 CD-RTOS kernel\n\
         • Philips MCD-212 Video Display Controller (Planes A & B, ICA/DCA display lists)\n\
@@ -1072,6 +1447,7 @@ pub fn show_about_dialog(owner: *mut std::ffi::c_void) {
         • Win32 GUI menu with disc hot-swapping and configurable controls\n\
         • Direct USB gamepad (XInput / DirectInput) and precise mouse capture\n\n\
         Special Thanks & Acknowledgements:\n\
+        • whatever-industries (E-Di emulator: MIT motion-adaptive de-interlacer & CD-i hardware research)\n\
         • The MAME Team (BSD-3-Clause CD-i drivers: cdi, mcd212, cdicdic, scc68070)\n\
         • The CDi_MiSTer project (ash2020) for FPGA hardware research\n\
         • The CD-i preservation community"

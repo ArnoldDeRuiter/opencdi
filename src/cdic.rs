@@ -99,6 +99,8 @@ pub struct Cdic {
     pub buf_elapsed: u32,
     pub map_finished: bool,
     pub map_sector_cycles: u32,
+    // Set when Mode 2 real-time disc audio is routed to 0x2800/0x3200 (already decoded into `audio.main`), cleared on host writes to map RAM.
+    pub disc_audio_in_map_ram: bool,
     // Audio channel the decoder took over with the last command 0x2E.
     pub dsp_achan: u16,
     pub cdda_playing: bool,
@@ -110,6 +112,13 @@ pub struct Cdic {
 
     pub scramble_table: [u8; 2448],
     pub cd_byteswap: bool,
+
+    // Mode 2 stream cadence tracking for CloneCD unreadable-sector (0x55) concealment
+    pub last_mode2_data_subheader: [u8; 4],
+    pub has_last_mode2_data: bool,
+    pub last_mode2_audio_subheader: [u8; 4],
+    pub last_audio_lba: u32,
+    pub last_audio_interval: u32,
 }
 
 impl Cdic {
@@ -144,6 +153,7 @@ impl Cdic {
             buf_elapsed: 0,
             map_finished: false,
             map_sector_cycles: crate::mcd212::VideoMode::Pal.cycles_per_sector(),
+            disc_audio_in_map_ram: false,
             dsp_achan: 0,
             cdda_playing: false,
 
@@ -153,6 +163,12 @@ impl Cdic {
 
             scramble_table: generate_sector_scramble(),
             cd_byteswap: false,
+
+            last_mode2_data_subheader: [0; 4],
+            has_last_mode2_data: false,
+            last_mode2_audio_subheader: [0; 4],
+            last_audio_lba: 0,
+            last_audio_interval: 0,
         }
     }
 
@@ -186,12 +202,30 @@ impl Cdic {
         self.buf_group = 0;
         self.buf_elapsed = 0;
         self.map_finished = false;
+        self.disc_audio_in_map_ram = false;
         self.dsp_achan = 0;
         self.cdda_playing = false;
 
         self.cycle_accumulator = 0;
         self.irq_pending = false;
         self.dma_triggered = false;
+        self.reset_concealment_state();
+    }
+
+    // Host/DMA writes into CDIC RAM 0x2800..0x3C00 supply a sound map rather than mirroring disc Mode 2 sectors.
+    pub fn write_ram_byte(&mut self, addr: usize, value: u8) {
+        self.ram[addr] = value;
+        if addr >= 0x2800 {
+            self.disc_audio_in_map_ram = false;
+        }
+    }
+
+    pub fn write_ram_word(&mut self, addr: usize, value: u16) {
+        self.ram[addr] = (value >> 8) as u8;
+        self.ram[addr + 1] = value as u8;
+        if addr + 1 >= 0x2800 {
+            self.disc_audio_in_map_ram = false;
+        }
     }
 
     pub fn read_reg(&mut self, offset: u32) -> u16 {
@@ -281,8 +315,11 @@ impl Cdic {
                     self.update_interrupt();
                     return;
                 }
-                // Bit 11 alone starts the map only with no audio channel; an empty map on an idle decoder ends at once with the finished flag.
-                let bit11_start = (val & 0x0800) != 0 && (self.audio_channel == 0 || self.ram[0x2800 + 11] != 0xFF) && (val & 0x2000) == 0;
+                // Bit 11 alone starts a host sound map (unless Mode 2 disc audio owns 0x2800/0x3200); an empty map on an idle decoder ends at once with the finished flag.
+                let bit11_start = (val & 0x0800) != 0
+                    && !self.disc_audio_in_map_ram
+                    && (self.audio_channel == 0 || self.ram[0x2800 + 11] != 0xFF)
+                    && (val & 0x2000) == 0;
                 if bit11_start || (val & 0x2000) != 0 {
                     // A start while a map plays is ignored; over a stopped buffer still playing it waits for that buffer.
                     if !self.map_on {
@@ -373,12 +410,15 @@ impl Cdic {
         self.disc_mode = mode;
         self.curr_lba = new_lba;
         self.disc_spinup_counter = 0;
-        self.cycle_accumulator = 170_000;
+        self.cycle_accumulator = 0;
 
         if is_seek {
             self.audio.left_state.reset();
             self.audio.right_state.reset();
             self.audio.main.clear();
+        }
+        if is_seek || mode != 2 {
+            self.reset_concealment_state();
         }
 
         info!(
@@ -395,6 +435,42 @@ impl Cdic {
         self.disc_spinup_counter = 0;
         self.cycle_accumulator = 0;
         self.cdda_playing = false;
+        self.reset_concealment_state();
+    }
+
+    fn reset_concealment_state(&mut self) {
+        self.last_mode2_data_subheader = [0; 4];
+        self.has_last_mode2_data = false;
+        self.last_mode2_audio_subheader = [0; 4];
+        self.last_audio_lba = 0;
+        self.last_audio_interval = 0;
+    }
+
+    /// Detects CloneCD unreadable-sector placeholders (`mode = 1`, bytes `16..2352` all `0x55`)
+    /// found on authentic disc dumps such as Tetris (USA).
+    fn is_clonecd_unreadable_placeholder(buf: &[u8]) -> bool {
+        buf.len() >= CD_SECTOR_RAW_SIZE
+            && buf[15] == 1
+            && buf[16..CD_SECTOR_RAW_SIZE].iter().all(|&b| b == 0x55)
+    }
+
+    fn conceal_clonecd_placeholder(&mut self, buf: &mut [u8; CD_SECTOR_RAW_SIZE]) -> bool {
+        let is_audio_slot = self.last_audio_interval > 0
+            && self.curr_lba > self.last_audio_lba
+            && (self.curr_lba - self.last_audio_lba) % self.last_audio_interval == 0;
+        let subheader = if is_audio_slot {
+            self.last_mode2_audio_subheader
+        } else if self.has_last_mode2_data {
+            self.last_mode2_data_subheader
+        } else {
+            return false;
+        };
+
+        buf[15] = 2;
+        buf[16..20].copy_from_slice(&subheader);
+        buf[20..24].copy_from_slice(&subheader);
+        buf[24..CD_SECTOR_RAW_SIZE].fill(0);
+        true
     }
 
     fn handle_cdic_command(&mut self) {
@@ -665,20 +741,56 @@ impl Cdic {
     fn track_q_fields(&self, cd: &CdRom) -> [u8; 12] {
         let real_lba = self.curr_lba + 150;
         let bcd = |v: u32| (((v / 10) << 4) | (v % 10)) as u8;
-        let (cur_track_num, cur_track_ctrl, rel_lba) = if let Some(t) = cd.tracks.iter().find(|t| self.curr_lba >= t.start_lba && self.curr_lba < t.start_lba + t.length_sectors) {
-            (t.number, t.control, self.curr_lba - t.start_lba)
+        let (cur_track_num, cur_track_ctrl, index, rel_lba) = if let Some(t) = cd.track_at_lba(self.curr_lba) {
+            if self.curr_lba < t.start_lba {
+                (t.number, t.control, 0x00, t.start_lba - self.curr_lba)
+            } else {
+                (t.number, t.control, 0x01, self.curr_lba - t.start_lba)
+            }
         } else {
-            (1, 0x41, self.curr_lba)
+            (1, 0x41, 0x01, self.curr_lba)
         };
         [
             cur_track_ctrl, // Control
             bcd(cur_track_num as u32), // Track
-            0x01, // Index
+            index, // Index (0x00 in pregap, 0x01 in track body)
             bcd(rel_lba / (60 * 75)), bcd((rel_lba / 75) % 60), bcd(rel_lba % 75), // Track relative MSF
             0x00,
             bcd(real_lba / (60 * 75)), bcd((real_lba / 75) % 60), bcd(real_lba % 75), // Absolute disc MSF
             0xFF, 0xFF, // CRC (init)
         ]
+    }
+
+    fn build_toc_packets(cd: &CdRom) -> Vec<[u8; 5]> {
+        let bcd = |v: u32| (((v / 10) << 4) | (v % 10)) as u8;
+        let total_abs = cd.total_sectors + 150;
+        let total_mins = total_abs / (60 * 75);
+        let total_secs = (total_abs / 75) % 60;
+        let total_frac = total_abs % 75;
+
+        let first_track = cd.tracks.first().map(|t| t.number).unwrap_or(1);
+        let last_track = cd.tracks.last().map(|t| t.number).unwrap_or(1);
+        let first_ctrl = cd.tracks.first().map(|t| t.control).unwrap_or(0x41);
+        let last_ctrl = cd.tracks.last().map(|t| t.control).unwrap_or(0x41);
+
+        let mut toc_packets: Vec<[u8; 5]> = Vec::with_capacity(3 + cd.tracks.len());
+        // Packet A0: First track, Disc type = 0x10 (CD-i / CD-i Ready), 0x20 (CD-ROM XA / Video CD), or 0x00 (CD-DA)
+        toc_packets.push([first_ctrl, 0xA0, bcd(first_track as u32), cd.disc_type, 0x00]);
+        // Packet A1: Last track
+        toc_packets.push([last_ctrl, 0xA1, bcd(last_track as u32), 0x00, 0x00]);
+        // Packet A2: Lead-out (absolute disc MSF = total_sectors + 150)
+        toc_packets.push([last_ctrl, 0xA2, bcd(total_mins), bcd(total_secs), bcd(total_frac)]);
+
+        // Track start packets (INDEX 01): [Control, Point, PMIN, PSEC, PFRAC]
+        for t in &cd.tracks {
+            let start_abs = t.start_lba + 150;
+            let tm = start_abs / (60 * 75);
+            let ts = (start_abs / 75) % 60;
+            let tf = start_abs % 75;
+            toc_packets.push([t.control, bcd(t.number as u32), bcd(tm), bcd(ts), bcd(tf)]);
+        }
+
+        toc_packets
     }
 
     fn add_q_crc(subcode: &mut [u8; 12]) {
@@ -765,8 +877,24 @@ impl Cdic {
                 }
             }
 
-            // Mode 2 sector filtering
-            if sector_buf[15] == 2 && self.disc_mode == 2 {
+            // Mode 2 sector filtering (Command 0x2A only delivers Mode 2 sectors; skip non-Mode 2 gap/pad sectors,
+            // while concealing CloneCD 0x55 unreadable-sector placeholders to keep real-time frame/audio cadence intact)
+            if self.disc_mode == 2 {
+                if sector_buf[15] != 2 {
+                    if self.command == 0x2A
+                        && Self::is_clonecd_unreadable_placeholder(&sector_buf)
+                        && self.conceal_clonecd_placeholder(&mut sector_buf)
+                    {
+                        debug!(
+                            "CDIC Read Mode 2 concealed CloneCD 0x55 placeholder at LBA={} as Mode 2 subheader={:02X?}",
+                            self.curr_lba,
+                            &sector_buf[20..24]
+                        );
+                    } else {
+                        debug!("CDIC Read Mode 2 skipped non-Mode 2 sector: LBA={}, mode=0x{:02X}", self.curr_lba, sector_buf[15]);
+                        return;
+                    }
+                }
                 let is_audio_sel = self.is_mode2_audio_selected(&sector_buf);
                 let is_sector_sel = self.is_mode2_sector_selected(&sector_buf);
 
@@ -782,10 +910,18 @@ impl Cdic {
                     let is_stereo = (coding & 0x03) == 0x01;
                     let is_8bit = (coding & 0x30) == 0x10;
                     let sample_rate = if (coding & 0x0C) == 0x04 { 18900 } else { 37800 };
+                    let count = get_sector_count_for_coding(coding);
 
-                    self.audio_sector_counter = get_sector_count_for_coding(coding);
+                    self.audio_sector_counter = count;
+                    self.last_mode2_audio_subheader.copy_from_slice(&sector_buf[20..24]);
+                    self.last_audio_lba = self.curr_lba;
+                    self.last_audio_interval = count as u32;
 
                     self.audio.decode_sector(&sector_buf[24..24 + 2304], is_stereo, is_8bit, sample_rate);
+                } else if is_sector_sel && (sector_buf[22] & 0x20) != 0 && (sector_buf[22] & (0x08 | 0x04 | 0x02)) != 0 {
+                    self.last_mode2_data_subheader.copy_from_slice(&sector_buf[20..24]);
+                    self.last_mode2_data_subheader[2] &= !(0x80 | 0x10 | 0x01);
+                    self.has_last_mode2_data = true;
                 }
 
                 if !is_sector_sel && !(self.command == 0x2A && is_audio_sel) {
@@ -807,40 +943,7 @@ impl Cdic {
         let frac_bcd = ((frac / 10) << 4) | (frac % 10);
 
         let mut subcode = if is_toc {
-            let total_sectors = cd.total_sectors;
-            let total_mins = (total_sectors / (60 * 75)) as u8;
-            let total_secs = ((total_sectors / 75) % 60) as u8;
-            let total_frac = (total_sectors % 75) as u8;
-            let tot_mins_bcd = ((total_mins / 10) << 4) | (total_mins % 10);
-            let tot_secs_bcd = ((total_secs / 10) << 4) | (total_secs % 10);
-            let tot_frac_bcd = ((total_frac / 10) << 4) | (total_frac % 10);
-
-            let first_track = cd.tracks.first().map(|t| t.number).unwrap_or(1);
-            let last_track = cd.tracks.last().map(|t| t.number).unwrap_or(1);
-            let first_bcd = ((first_track / 10) << 4) | (first_track % 10);
-            let last_bcd = ((last_track / 10) << 4) | (last_track % 10);
-
-            let mut toc_packets: Vec<[u8; 5]> = Vec::with_capacity(3 + cd.tracks.len());
-            // Packet A0: First track = 1, Disc type = 0x10 (CD-i) or 0x20 (CD-ROM XA / Video CD)
-            toc_packets.push([0x41, 0xA0, first_bcd, cd.disc_type, 0x00]);
-            // Packet A1: Last track
-            toc_packets.push([0x41, 0xA1, last_bcd, 0x00, 0x00]);
-            // Packet A2: Lead-out
-            toc_packets.push([0x41, 0xA2, tot_mins_bcd, tot_secs_bcd, tot_frac_bcd]);
-
-            // Track start packets: [Control, Point, PMIN, PSEC, PFRAC]
-            for t in &cd.tracks {
-                let start_abs = t.start_lba + 150;
-                let tm = (start_abs / (60 * 75)) as u8;
-                let ts = ((start_abs / 75) % 60) as u8;
-                let tf = (start_abs % 75) as u8;
-                let tm_bcd = ((tm / 10) << 4) | (tm % 10);
-                let ts_bcd = ((ts / 10) << 4) | (ts % 10);
-                let tf_bcd = ((tf / 10) << 4) | (tf % 10);
-                let num_bcd = ((t.number / 10) << 4) | (t.number % 10);
-                toc_packets.push([t.control, num_bcd, tm_bcd, ts_bcd, tf_bcd]);
-            }
-
+            let toc_packets = Self::build_toc_packets(cd);
             let pkt_idx = ((self.curr_lba as usize) / 3) % toc_packets.len();
             let toc_data = toc_packets[pkt_idx];
 
@@ -884,6 +987,7 @@ impl Cdic {
         // If Mode 2 audio selected with command 0x2A: route to ADPCM Sound Map buffer (+0x1400 words = +0x2800 bytes)
         if self.command == 0x2A && is_audio_sel {
             self.data_buffer |= 0x0004;
+            self.disc_audio_in_map_ram = true;
             dev_idx += 0x2800;
         }
 
@@ -924,9 +1028,10 @@ opencdi::impl_state!(Cdic {
     ram, audio,
     command, time, file, channel, audio_channel, audio_buffer, x_buffer, dma_control, z_buffer, interrupt_vector, data_buffer,
     disc_command, disc_mode, disc_spinup_counter, curr_lba,
-    audio_sector_counter, map_on, map_next, buf_addr, buf_coding, buf_group, buf_elapsed, map_finished, map_sector_cycles, dsp_achan, cdda_playing,
+    audio_sector_counter, map_on, map_next, buf_addr, buf_coding, buf_group, buf_elapsed, map_finished, map_sector_cycles, disc_audio_in_map_ram, dsp_achan, cdda_playing,
     cycle_accumulator, irq_pending, dma_triggered,
     cd_byteswap,
+    last_mode2_data_subheader, has_last_mode2_data, last_mode2_audio_subheader, last_audio_lba, last_audio_interval,
 } skip {
     scramble_table,
 });
@@ -1117,6 +1222,54 @@ mod tests {
         assert_eq!(c.buf_addr, 0x2800);
     }
 
+    #[test]
+    fn audctl_bit11_ignores_disc_mode2_buffer_and_re_enables_on_host_write() {
+        let mut sector = vec![0u8; 2352];
+        sector[15] = 0x02;
+        // Subheader (duplicated at 16..20 and 20..24): file=1, channel=5, submode=0x64 (RT+audio+EOR), coding=0x04 (level B mono)
+        for base in [16usize, 20] {
+            sector[base] = 0x01;
+            sector[base + 1] = 0x05;
+            sector[base + 2] = 0x64;
+            sector[base + 3] = 0x04;
+        }
+        let mut bin = Vec::with_capacity(sector.len() * 2);
+        bin.extend_from_slice(&sector);
+        bin.extend_from_slice(&sector);
+        let dir = std::env::temp_dir().join(format!("opencdi-mode2-audctl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.bin"), &bin).unwrap();
+        std::fs::write(dir.join("m.cue"), "FILE \"m.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n").unwrap();
+        let mut cd = Some(CdRom::open(dir.join("m.cue")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut c = Cdic::new();
+        c.command = 0x2A;
+        c.disc_command = 0x2A;
+        c.disc_mode = 2;
+        c.audio_channel = 1 << 5;
+        c.channel = 0xFFFF_FFFF;
+        c.process_sector(&mut cd);
+        c.curr_lba = 1;
+        c.process_sector(&mut cd);
+        assert!(c.disc_audio_in_map_ram);
+        assert_eq!(c.audio.total_sectors_decoded, 2);
+        assert_eq!((c.ram[0x2800 + 11], c.ram[0x3200 + 11]), (0x04, 0x04));
+
+        c.write_reg(0x3FA, 0x0800);
+        assert!(!c.map_on);
+        assert_eq!(c.buf_addr, 0xFFFF);
+        assert_eq!(c.audio.total_sectors_decoded, 2);
+
+        // Once host CPU/DMA writes a sound map descriptor into 0x2800..0x3C00, AUDCTL 0x0800 plays it.
+        c.write_ram_byte(0x2800 + 11, 0x10);
+        assert!(!c.disc_audio_in_map_ram);
+        c.write_reg(0x3FA, 0x0800);
+        assert!(c.map_on);
+        assert_eq!(c.buf_addr, 0x2800);
+    }
+
     const CD_SECTOR: u32 = 200_000;
 
     fn audio_disc(tag: &str, sectors: usize) -> CdRom {
@@ -1194,5 +1347,275 @@ mod tests {
         c.write_reg(0x3FE, 0x0001);
         assert!(!c.irq_pending);
         assert_eq!(c.read_reg(0x3F6), 0x8000);
+    }
+
+    #[test]
+    fn cdi_ready_subcode_q_reports_pregap_index0_and_toc_idx01() {
+        let dir = std::env::temp_dir().join("opencdi_test_cdi_ready_cdic");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut bin = vec![0u8; 32 * crate::cdrom::CD_SECTOR_RAW_SIZE];
+        let pvd = &mut bin[16 * crate::cdrom::CD_SECTOR_RAW_SIZE..(16 + 1) * crate::cdrom::CD_SECTOR_RAW_SIZE];
+        pvd[0..12].copy_from_slice(&crate::cdrom::CD_SYNC_HEADER);
+        pvd[15] = 2;
+        pvd[24..24 + 7].copy_from_slice(b"\x01CD-I  ");
+        pvd[24 + 8..24 + 15].copy_from_slice(b"CD-RTOS");
+        std::fs::write(dir.join("ready.bin"), &bin).unwrap();
+        std::fs::write(
+            dir.join("ready.cue"),
+            "FILE \"ready.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 00 00:00:00\n    INDEX 01 00:00:20\n  TRACK 02 AUDIO\n    INDEX 00 00:00:24\n    INDEX 01 00:00:26\n",
+        )
+        .unwrap();
+
+        let cd = CdRom::open(dir.join("ready.cue")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // TOC packets should list Track 1 at LBA 20 + 150 = 170 (00:02:20) and Track 2 at LBA 26 + 150 = 176 (00:02:26)
+        let toc = Cdic::build_toc_packets(&cd);
+        assert_eq!(toc.len(), 5);
+        assert_eq!(toc[0], [0x01, 0xA0, 0x01, 0x00, 0x00]); // Track 1 audio, CD-i Ready disc_type=0x00 (Green Book Ch. VIII)
+        assert_eq!(toc[1], [0x01, 0xA1, 0x02, 0x00, 0x00]);
+        assert_eq!(toc[2], [0x01, 0xA2, 0x00, 0x02, 0x32]); // 32 + 150 = 182 frames = 00:02:32
+        assert_eq!(toc[3], [0x01, 0x01, 0x00, 0x02, 0x20]); // Track 1 INDEX 01
+        assert_eq!(toc[4], [0x01, 0x02, 0x00, 0x02, 0x26]); // Track 2 INDEX 01
+
+        let mut c = Cdic::new();
+        // Inside Track 1 pregap (LBA 16): Index 00, countdown = 20 - 16 = 4 frames
+        c.curr_lba = 16;
+        let q_pregap1 = c.track_q_fields(&cd);
+        assert_eq!(q_pregap1[0..6], [0x01, 0x01, 0x00, 0x00, 0x00, 0x04]);
+
+        // Inside Track 2 pregap (LBA 24): Index 00, Track 2, countdown = 2 frames
+        c.curr_lba = 24;
+        let q_pregap2 = c.track_q_fields(&cd);
+        assert_eq!(q_pregap2[0..6], [0x01, 0x02, 0x00, 0x00, 0x00, 0x02]);
+
+        // Track 2 INDEX 01 (LBA 27): Index 01, Track 2, rel = 1 frame
+        c.curr_lba = 27;
+        let q_t2 = c.track_q_fields(&cd);
+        assert_eq!(q_t2[0..6], [0x01, 0x02, 0x01, 0x00, 0x00, 0x01]);
+    }
+
+    #[test]
+    fn chd_cdi_ready_apprentice_toc_reports_audio_type_and_track1_idx01() {
+        let entries = [
+            crate::cdrom::parse_chd_track_entry(
+                "TRACK:1 TYPE:AUDIO SUBTYPE:NONE FRAMES:81650 PREGAP:69150 PGTYPE:VAUDIO PGSUB:NONE POSTGAP:0\0",
+            )
+            .unwrap(),
+            crate::cdrom::parse_chd_track_entry(
+                "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:12000 PREGAP:150 PGTYPE:VAUDIO PGSUB:NONE POSTGAP:0\0",
+            )
+            .unwrap(),
+        ];
+        let (tracks, total_sectors) = crate::cdrom::build_chd_tracks(&entries);
+        assert!(CdRom::is_cdi_ready_layout(&tracks));
+        // Once LBA 16 decodes CD-RTOS on a CD-i Ready CHD, detect_disc_type sets disc_type = 0x00.
+        let cd = CdRom::from_tracks_for_test(tracks, total_sectors, 0x00);
+        let toc = Cdic::build_toc_packets(&cd);
+        assert_eq!(toc[0], [0x01, 0xA0, 0x01, 0x00, 0x00]); // Track 1 audio, A0 PSEC = 0x00 (CD-i Ready)
+        assert_eq!(toc[3], [0x01, 0x01, 0x15, 0x24, 0x00]); // Track 1 INDEX 01 = 69150 + 150 = 69300 = 15:24:00
+    }
+
+    #[test]
+    fn read_mode2_skips_non_mode2_gap_sectors() {
+        let dir = std::env::temp_dir().join(format!("opencdi-mode2-skip-nonm2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_hdr = |sec: &mut [u8], lba: u32, mode: u8| {
+            let abs = lba + 150;
+            let bcd = |v: u32| (((v / 10) << 4) | (v % 10)) as u8;
+            sec[0..12].copy_from_slice(&crate::cdrom::CD_SYNC_HEADER);
+            sec[12] = bcd(abs / (60 * 75));
+            sec[13] = bcd((abs / 75) % 60);
+            sec[14] = bcd(abs % 75);
+            sec[15] = mode;
+        };
+
+        let mut s0 = [0u8; 2352];
+        make_hdr(&mut s0, 0, 2);
+        for base in [16usize, 20] {
+            s0[base] = 0x01;
+            s0[base + 1] = 0x00;
+            s0[base + 2] = 0x62; // RT + Form 2 + Video
+            s0[base + 3] = 0x04;
+        }
+        s0[24] = 0x11;
+
+        // Sector 1: Genuine Mode 1 gap/pad sector (non-0x55 payload)
+        let mut s1 = [0u8; 2352];
+        make_hdr(&mut s1, 1, 1);
+
+        let mut s2 = [0u8; 2352];
+        make_hdr(&mut s2, 2, 2);
+        for base in [16usize, 20] {
+            s2[base] = 0x01;
+            s2[base + 1] = 0x01;
+            s2[base + 2] = 0x64; // RT + Form 2 + Audio
+            s2[base + 3] = 0x05;
+        }
+
+        let mut bin = Vec::with_capacity(2352 * 3);
+        bin.extend_from_slice(&s0);
+        bin.extend_from_slice(&s1);
+        bin.extend_from_slice(&s2);
+        std::fs::write(dir.join("gap.bin"), &bin).unwrap();
+        std::fs::write(dir.join("gap.cue"), "FILE \"gap.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n").unwrap();
+        let mut cd = Some(CdRom::open(dir.join("gap.cue")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut c = Cdic::new();
+        c.file = 0x0100;
+        c.channel = 0xFFFF_FFFF;
+        c.audio_channel = 1 << 1;
+        c.write_reg(0x00, 0x2A);
+        c.write_reg(0x02, 0x0002); // MSF 00:02:00 -> LBA 0
+        c.write_reg(0x04, 0x0000);
+        c.write_reg(0x3FE, 0xC000); // Execute Read Mode 2 (DBUF IRQ4 enabled)
+
+        // Sector 0 (Mode 2 selected): delivered with XBUF + IRQ4
+        c.step_cycles(CD_SECTOR, CD_SECTOR, &mut cd);
+        assert_ne!(c.read_reg(0x3F6) & 0x8000, 0);
+        assert!(!c.irq_pending);
+
+        // Sector 1 (genuine Mode 1 gap): must be skipped without delivering into XBUF/IRQ4 or stopping read
+        c.step_cycles(CD_SECTOR, CD_SECTOR, &mut cd);
+        assert_eq!(c.x_buffer & 0x8000, 0);
+        assert!(!c.irq_pending);
+        assert_eq!(c.disc_command, 0x2A);
+
+        // Sector 2 (Mode 2 audio): stream continues cleanly and decodes audio
+        c.step_cycles(CD_SECTOR, CD_SECTOR, &mut cd);
+        assert_ne!(c.x_buffer & 0x8000, 0);
+        assert!(c.irq_pending);
+        assert_eq!(c.audio.total_sectors_decoded, 1);
+    }
+
+    #[test]
+    fn read_mode2_conceals_clonecd_0x55_placeholders_by_stream_cadence() {
+        let dir = std::env::temp_dir().join(format!("opencdi-mode2-conceal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_hdr = |sec: &mut [u8], lba: u32, mode: u8| {
+            let abs = lba + 150;
+            let bcd = |v: u32| (((v / 10) << 4) | (v % 10)) as u8;
+            sec[0..12].copy_from_slice(&crate::cdrom::CD_SYNC_HEADER);
+            sec[12] = bcd(abs / (60 * 75));
+            sec[13] = bcd((abs / 75) % 60);
+            sec[14] = bcd(abs % 75);
+            sec[15] = mode;
+        };
+        let make_mode2 = |lba: u32, subhdr: [u8; 4], fill: u8| {
+            let mut s = [fill; 2352];
+            make_hdr(&mut s, lba, 2);
+            s[16..20].copy_from_slice(&subhdr);
+            s[20..24].copy_from_slice(&subhdr);
+            s
+        };
+        let make_placeholder = |lba: u32| {
+            let mut s = [0x55u8; 2352];
+            make_hdr(&mut s, lba, 1);
+            s
+        };
+
+        // LBA 0: ADPCM Level C stereo audio (coding=0x05 -> 8-sector cadence)
+        // LBA 1..6: RL7 video (subheader 01 00 62 04); LBA 5 is a CloneCD 0x55 placeholder (video slot)
+        // LBA 7: video; LBA 8: CloneCD 0x55 placeholder on exact +8 audio slot
+        let mut bin = Vec::with_capacity(2352 * 9);
+        bin.extend_from_slice(&make_mode2(0, [0x01, 0x01, 0x64, 0x05], 0x10));
+        for lba in 1..=7 {
+            if lba == 5 {
+                bin.extend_from_slice(&make_placeholder(lba));
+            } else {
+                bin.extend_from_slice(&make_mode2(lba, [0x01, 0x00, 0x62, 0x04], 0x22));
+            }
+        }
+        bin.extend_from_slice(&make_placeholder(8));
+
+        std::fs::write(dir.join("tet.bin"), &bin).unwrap();
+        std::fs::write(dir.join("tet.cue"), "FILE \"tet.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n").unwrap();
+        let mut cd = Some(CdRom::open(dir.join("tet.cue")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut c = Cdic::new();
+        c.file = 0x0100;
+        c.channel = 0xFFFF_FFFF;
+        c.audio_channel = 1 << 1;
+        c.write_reg(0x00, 0x2A);
+        c.write_reg(0x02, 0x0002); // LBA 0
+        c.write_reg(0x04, 0x0000);
+        c.write_reg(0x3FE, 0xC000);
+
+        // Advance LBA 0..4 (1 audio + 4 video)
+        for _ in 0..5 {
+            c.step_cycles(CD_SECTOR, CD_SECTOR, &mut cd);
+            let _ = c.read_reg(0x3F6);
+        }
+        assert_eq!(c.audio.total_sectors_decoded, 1);
+
+        // LBA 5: CloneCD 0x55 on a video slot must be concealed as Mode 2 video with zeroed payload
+        c.step_cycles(CD_SECTOR, CD_SECTOR, &mut cd);
+        assert_ne!(c.x_buffer & 0x8000, 0);
+        assert!(c.irq_pending);
+        assert_eq!(c.audio.total_sectors_decoded, 1);
+        let base = ((c.data_buffer & 0x0005) as usize) * 0x0A00;
+        assert_eq!(c.ram[base + 3], 2); // Mode 2 header
+        assert_eq!(&c.ram[base + 8..base + 12], &[0x01, 0x00, 0x62, 0x04]); // Video subheader
+        assert!(c.ram[base + 12..base + 12 + 32].iter().all(|&b| b == 0), "concealed video payload must be zeroed");
+        let _ = c.read_reg(0x3F6);
+
+        // LBA 6..7: normal video sectors
+        for _ in 0..2 {
+            c.step_cycles(CD_SECTOR, CD_SECTOR, &mut cd);
+            let _ = c.read_reg(0x3F6);
+        }
+
+        // LBA 8: CloneCD 0x55 on exact +8 audio slot must conceal as silent Mode 2 audio
+        c.step_cycles(CD_SECTOR, CD_SECTOR, &mut cd);
+        assert_ne!(c.x_buffer & 0x8000, 0);
+        assert_eq!(c.audio.total_sectors_decoded, 2);
+        assert_eq!(c.disc_command, 0x2A);
+    }
+
+    #[test]
+    fn init_disc_read_waits_full_sector_period_before_first_sector_irq() {
+        let dir = std::env::temp_dir().join(format!("opencdi-init-sector-timing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut sec = [0u8; 2352];
+        sec[0..12].copy_from_slice(&crate::cdrom::CD_SYNC_HEADER);
+        sec[12] = 0x00;
+        sec[13] = 0x02;
+        sec[14] = 0x00;
+        sec[15] = 2;
+        // Mode 2 Form 1 + EOF (0x80)
+        sec[16..20].copy_from_slice(&[0x00, 0x00, 0x89, 0x00]);
+        sec[20..24].copy_from_slice(&[0x00, 0x00, 0x89, 0x00]);
+
+        std::fs::write(dir.join("single.bin"), &sec).unwrap();
+        std::fs::write(dir.join("single.cue"), "FILE \"single.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n").unwrap();
+        let mut cd = Some(CdRom::open(dir.join("single.cue")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut c = Cdic::new();
+        c.file = 0;
+        c.channel = 0xFFFF_FFFF;
+        c.write_reg(0x00, 0x2A); // Read Mode 2
+        c.write_reg(0x02, 0x0002); // 00:02:00 (LBA 0)
+        c.write_reg(0x04, 0x0000);
+        c.write_reg(0x3FE, 0xC000); // Execute Read Mode 2 (DBUF IRQ4 enabled)
+
+        // Freshly started disc read must wait a full 1x sector period before firing IRQ4
+        c.step_cycles(CD_SECTOR - 1, CD_SECTOR, &mut cd);
+        assert!(!c.irq_pending, "first sector IRQ4 fired prematurely before 1x sector period");
+        assert_eq!(c.x_buffer & 0x8000, 0);
+
+        c.step_cycles(1, CD_SECTOR, &mut cd);
+        assert!(c.irq_pending, "first sector IRQ4 did not assert after full 1x sector period");
+        assert_ne!(c.x_buffer & 0x8000, 0);
     }
 }

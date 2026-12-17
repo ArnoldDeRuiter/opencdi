@@ -104,7 +104,10 @@ impl Buffer {
     /// or -1 if none is found.
     pub fn next_start_code(&mut self) -> i32 {
         self.align();
-        while self.has(5 << 3) {
+        while self.has(5 << 3)
+            || (self.has(4 << 3)
+                && self.bytes[(self.bit_index >> 3) + 3] == 0xB7)
+        {
             let byte_index = self.bit_index >> 3;
             if self.bytes[byte_index] == 0x00
                 && self.bytes[byte_index + 1] == 0x00
@@ -134,6 +137,19 @@ impl Buffer {
         let current = self.find_start_code(code);
         self.bit_index = previous;
         current
+    }
+
+    /// Byte offset of the first `00 00 01 <code>` at or after the current byte-aligned read position.
+    pub fn start_code_offset(&self, code: u8) -> Option<usize> {
+        let b = &self.bytes;
+        let mut i = (self.bit_index + 7) >> 3;
+        while i + 4 <= b.len() {
+            if b[i] == 0x00 && b[i + 1] == 0x00 && b[i + 2] == 0x01 && b[i + 3] == code {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Current read position in bytes (rounded down).

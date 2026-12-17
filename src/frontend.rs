@@ -18,6 +18,123 @@ pub enum InputDeviceMode {
     Mouse,   // Mouse Philips CD-i (Cursore Fisico Host)
 }
 
+/// Physical USB gamepad button that can be assigned to any CD-i action (Button 1, Button 2, Button 1+2, or Pad Speed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamepadButton {
+    South,
+    East,
+    West,
+    North,
+    LeftTrigger,
+    RightTrigger,
+    LeftTrigger2,
+    RightTrigger2,
+    Start,
+    Select,
+    LeftThumb,
+    RightThumb,
+    None,
+}
+
+impl GamepadButton {
+    pub const ALL: [GamepadButton; 13] = [
+        GamepadButton::South,
+        GamepadButton::East,
+        GamepadButton::West,
+        GamepadButton::North,
+        GamepadButton::LeftTrigger,
+        GamepadButton::RightTrigger,
+        GamepadButton::LeftTrigger2,
+        GamepadButton::RightTrigger2,
+        GamepadButton::Start,
+        GamepadButton::Select,
+        GamepadButton::LeftThumb,
+        GamepadButton::RightThumb,
+        GamepadButton::None,
+    ];
+
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            GamepadButton::South => "South",
+            GamepadButton::East => "East",
+            GamepadButton::West => "West",
+            GamepadButton::North => "North",
+            GamepadButton::LeftTrigger => "L1",
+            GamepadButton::RightTrigger => "R1",
+            GamepadButton::LeftTrigger2 => "L2",
+            GamepadButton::RightTrigger2 => "R2",
+            GamepadButton::Start => "Start",
+            GamepadButton::Select => "Select",
+            GamepadButton::LeftThumb => "L3",
+            GamepadButton::RightThumb => "R3",
+            GamepadButton::None => "None",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            GamepadButton::South => "A / Cross (South)",
+            GamepadButton::East => "B / Circle (East)",
+            GamepadButton::West => "X / Square (West)",
+            GamepadButton::North => "Y / Triangle (North)",
+            GamepadButton::LeftTrigger => "L1 / LB",
+            GamepadButton::RightTrigger => "R1 / RB",
+            GamepadButton::LeftTrigger2 => "L2 / LT",
+            GamepadButton::RightTrigger2 => "R2 / RT",
+            GamepadButton::Start => "Start / Options",
+            GamepadButton::Select => "Select / Back / Share",
+            GamepadButton::LeftThumb => "L3 (Left Stick Press)",
+            GamepadButton::RightThumb => "R3 (Right Stick Press)",
+            GamepadButton::None => "Disabled",
+        }
+    }
+
+    pub fn from_ini_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "SOUTH" | "A" | "CROSS" => Some(GamepadButton::South),
+            "EAST" | "B" | "CIRCLE" => Some(GamepadButton::East),
+            "WEST" | "X" | "SQUARE" => Some(GamepadButton::West),
+            "NORTH" | "Y" | "TRIANGLE" => Some(GamepadButton::North),
+            "L1" | "LB" | "LEFTTRIGGER" | "LEFTBUMPER" => Some(GamepadButton::LeftTrigger),
+            "R1" | "RB" | "RIGHTTRIGGER" | "RIGHTBUMPER" => Some(GamepadButton::RightTrigger),
+            "L2" | "LT" | "LEFTTRIGGER2" => Some(GamepadButton::LeftTrigger2),
+            "R2" | "RT" | "RIGHTTRIGGER2" => Some(GamepadButton::RightTrigger2),
+            "START" | "OPTIONS" | "MENU" => Some(GamepadButton::Start),
+            "SELECT" | "BACK" | "SHARE" | "VIEW" => Some(GamepadButton::Select),
+            "L3" | "LEFTTHUMB" => Some(GamepadButton::LeftThumb),
+            "R3" | "RIGHTTHUMB" => Some(GamepadButton::RightThumb),
+            "NONE" | "OFF" | "DISABLED" => Some(GamepadButton::None),
+            _ => None,
+        }
+    }
+
+    pub const fn to_gilrs(self) -> Option<gilrs::Button> {
+        match self {
+            GamepadButton::South => Some(gilrs::Button::South),
+            GamepadButton::East => Some(gilrs::Button::East),
+            GamepadButton::West => Some(gilrs::Button::West),
+            GamepadButton::North => Some(gilrs::Button::North),
+            GamepadButton::LeftTrigger => Some(gilrs::Button::LeftTrigger),
+            GamepadButton::RightTrigger => Some(gilrs::Button::RightTrigger),
+            GamepadButton::LeftTrigger2 => Some(gilrs::Button::LeftTrigger2),
+            GamepadButton::RightTrigger2 => Some(gilrs::Button::RightTrigger2),
+            GamepadButton::Start => Some(gilrs::Button::Start),
+            GamepadButton::Select => Some(gilrs::Button::Select),
+            GamepadButton::LeftThumb => Some(gilrs::Button::LeftThumb),
+            GamepadButton::RightThumb => Some(gilrs::Button::RightThumb),
+            GamepadButton::None => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamepadAction {
+    Btn1,
+    Btn2,
+    Btn12,
+    SpeedSwitch,
+}
+
 pub fn key_to_string(key: Key) -> &'static str {
     match key {
         Key::ArrowUp => "Up",
@@ -147,13 +264,20 @@ pub fn string_to_key(s: &str) -> Option<Key> {
 pub struct KeyBindings {
     pub profile: InputProfile,
     pub input_device: InputDeviceMode,
+    pub crosshair: crate::mcd212::CrosshairMode,
     pub mouse_sensitivity: f32,
+    pub pad_speed: crate::input_script::PadSpeed,
     pub up: Key,
     pub down: Key,
     pub left: Key,
     pub right: Key,
     pub btn1: Key,
     pub btn2: Key,
+    pub btn12: Key,
+    pub pad_btn1: GamepadButton,
+    pub pad_btn2: GamepadButton,
+    pub pad_btn12: GamepadButton,
+    pub pad_speed_btn: GamepadButton,
 }
 
 impl KeyBindings {
@@ -161,16 +285,41 @@ impl KeyBindings {
         let mut bindings = Self {
             profile: InputProfile::Standard,
             input_device: InputDeviceMode::Gamepad,
-            mouse_sensitivity: 0.50,
+            crosshair: crate::mcd212::CrosshairMode::Off,
+            mouse_sensitivity: 1.00,
+            pad_speed: crate::input_script::PadSpeed::Medium,
             up: Key::ArrowUp,
             down: Key::ArrowDown,
             left: Key::ArrowLeft,
             right: Key::ArrowRight,
             btn1: Key::KeyZ,
             btn2: Key::KeyX,
+            btn12: Key::KeyC,
+            pad_btn1: GamepadButton::South,
+            pad_btn2: GamepadButton::East,
+            pad_btn12: GamepadButton::West,
+            pad_speed_btn: GamepadButton::LeftTrigger,
         };
         bindings.load_from_ini();
         bindings
+    }
+
+    pub fn gamepad_button(&self, action: GamepadAction) -> GamepadButton {
+        match action {
+            GamepadAction::Btn1 => self.pad_btn1,
+            GamepadAction::Btn2 => self.pad_btn2,
+            GamepadAction::Btn12 => self.pad_btn12,
+            GamepadAction::SpeedSwitch => self.pad_speed_btn,
+        }
+    }
+
+    pub fn set_gamepad_button(&mut self, action: GamepadAction, btn: GamepadButton) {
+        match action {
+            GamepadAction::Btn1 => self.pad_btn1 = btn,
+            GamepadAction::Btn2 => self.pad_btn2 = btn,
+            GamepadAction::Btn12 => self.pad_btn12 = btn,
+            GamepadAction::SpeedSwitch => self.pad_speed_btn = btn,
+        }
     }
 
     // User choice: apply and write the ini
@@ -189,6 +338,7 @@ impl KeyBindings {
                 self.right = Key::ArrowRight;
                 self.btn1 = Key::KeyZ;
                 self.btn2 = Key::KeyX;
+                self.btn12 = Key::KeyC;
             }
             InputProfile::Wasd => {
                 self.up = Key::KeyW;
@@ -197,6 +347,7 @@ impl KeyBindings {
                 self.right = Key::KeyD;
                 self.btn1 = Key::KeyJ;
                 self.btn2 = Key::KeyK;
+                self.btn12 = Key::KeyU;
             }
             InputProfile::Numpad => {
                 self.up = Key::Numpad8;
@@ -205,6 +356,7 @@ impl KeyBindings {
                 self.right = Key::Numpad6;
                 self.btn1 = Key::Numpad1;
                 self.btn2 = Key::Numpad0;
+                self.btn12 = Key::Numpad3;
             }
             InputProfile::Custom => {
                 // Keep custom key configuration intact
@@ -227,19 +379,31 @@ impl KeyBindings {
             "# OpenCDi Controls Configuration\n\
              # Input Device: Gamepad | Mouse (Exclusive active input device)\n\
              input_device={}\n\
+             # Lightgun Crosshair Overlay: Off | Auto (when game hides cursor) | Always\n\
+             crosshair={}\n\
              # Mouse sensitivity multiplier (0.50 = 50% recommended for modern high-DPI mice)\n\
              mouse_sensitivity={:.2}\n\
+             # Philips CD-i Gamepad (22ER9021) 3-level cursor speed: 1 (Slow) | 2 (Medium) | 3 (Fast)\n\
+             pad_speed={}\n\
              # Profile: Standard | WASD | Numpad | Custom\n\
              profile={}\n\n\
-             # Custom key bindings (active with profile=Custom or as overrides):\n\
+             # Custom keyboard bindings (active with profile=Custom or as overrides):\n\
              up={}\n\
              down={}\n\
              left={}\n\
              right={}\n\
              btn1={}\n\
-             btn2={}\n",
+             btn2={}\n\
+             btn12={}\n\n\
+             # USB Gamepad button mapping (South, East, West, North, L1, R1, L2, R2, Start, Select, L3, R3, None):\n\
+             gamepad_btn1={}\n\
+             gamepad_btn2={}\n\
+             gamepad_btn12={}\n\
+             gamepad_speed_btn={}\n",
             dev_str,
+            self.crosshair.as_ini_str(),
             self.mouse_sensitivity,
+            self.pad_speed.level(),
             prof_str,
             key_to_string(self.up),
             key_to_string(self.down),
@@ -247,6 +411,11 @@ impl KeyBindings {
             key_to_string(self.right),
             key_to_string(self.btn1),
             key_to_string(self.btn2),
+            key_to_string(self.btn12),
+            self.pad_btn1.as_ini_str(),
+            self.pad_btn2.as_ini_str(),
+            self.pad_btn12.as_ini_str(),
+            self.pad_speed_btn.as_ini_str(),
         );
         let _ = std::fs::write("opencdi_controls.ini", content);
     }
@@ -266,11 +435,27 @@ impl KeyBindings {
                             "mouse" => self.input_device = InputDeviceMode::Mouse,
                             _ => self.input_device = InputDeviceMode::Gamepad,
                         },
+                        "crosshair" => {
+                            if let Some(m) = crate::mcd212::CrosshairMode::from_str_opt(parts[1]) {
+                                self.crosshair = m;
+                            }
+                        }
                         "mouse_sensitivity" | "sensitivity" => {
                             let clean = parts[1].trim_end_matches('%');
                             if let Ok(val) = clean.parse::<f32>() {
                                 let factor = if val > 5.0 { val / 100.0 } else { val };
                                 self.mouse_sensitivity = factor.clamp(0.05, 10.0);
+                            }
+                        },
+                        "pad_speed" => {
+                            if let Ok(lvl) = parts[1].parse::<u8>() {
+                                self.pad_speed = crate::input_script::PadSpeed::from_level(lvl);
+                            } else {
+                                self.pad_speed = match parts[1].to_lowercase().as_str() {
+                                    "low" | "slow" => crate::input_script::PadSpeed::Low,
+                                    "high" | "fast" => crate::input_script::PadSpeed::High,
+                                    _ => crate::input_script::PadSpeed::Medium,
+                                };
                             }
                         },
                         "profile" => match parts[1].to_lowercase().as_str() {
@@ -288,6 +473,11 @@ impl KeyBindings {
                         "right" => if let Some(k) = string_to_key(parts[1]) { self.right = k; detected_custom = true; }
                         "btn1" => if let Some(k) = string_to_key(parts[1]) { self.btn1 = k; detected_custom = true; }
                         "btn2" => if let Some(k) = string_to_key(parts[1]) { self.btn2 = k; detected_custom = true; }
+                        "btn12" | "btn3" => if let Some(k) = string_to_key(parts[1]) { self.btn12 = k; detected_custom = true; }
+                        "gamepad_btn1" => if let Some(b) = GamepadButton::from_ini_str(parts[1]) { self.pad_btn1 = b; }
+                        "gamepad_btn2" => if let Some(b) = GamepadButton::from_ini_str(parts[1]) { self.pad_btn2 = b; }
+                        "gamepad_btn12" | "gamepad_btn3" => if let Some(b) = GamepadButton::from_ini_str(parts[1]) { self.pad_btn12 = b; }
+                        "gamepad_speed_btn" => if let Some(b) = GamepadButton::from_ini_str(parts[1]) { self.pad_speed_btn = b; }
                         _ => {}
                     }
                 }
@@ -302,6 +492,98 @@ impl KeyBindings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScaleMode {
+    #[default]
+    FitWindow,
+    FitHeight,
+    Integer,
+}
+
+impl ScaleMode {
+    pub fn as_ini_str(self) -> &'static str {
+        match self {
+            ScaleMode::FitWindow => "fit_window",
+            ScaleMode::FitHeight => "fit_height",
+            ScaleMode::Integer => "integer",
+        }
+    }
+
+    pub fn from_ini_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fit_window" | "fit" | "aspect" | "window" => Some(ScaleMode::FitWindow),
+            "fit_height" | "fill_height" | "height" | "4:3" => Some(ScaleMode::FitHeight),
+            "integer" | "pixel" => Some(ScaleMode::Integer),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ScaleMode::FitWindow => "Fit Window (Full Frame 768x560)",
+            ScaleMode::FitHeight => "Fill Height (Crop Vertical Borders, 4:3)",
+            ScaleMode::Integer => "Integer Scaling (Pixel-Perfect)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScanlinesMode {
+    #[default]
+    Off,
+    Light,
+    Medium,
+    Strong,
+}
+
+impl ScanlinesMode {
+    pub fn as_ini_str(self) -> &'static str {
+        match self {
+            ScanlinesMode::Off => "off",
+            ScanlinesMode::Light => "light",
+            ScanlinesMode::Medium => "medium",
+            ScanlinesMode::Strong => "strong",
+        }
+    }
+
+    pub fn from_ini_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" | "false" => Some(ScanlinesMode::Off),
+            "light" | "25" | "25%" | "low" => Some(ScanlinesMode::Light),
+            "medium" | "50" | "50%" | "on" | "true" | "1" => Some(ScanlinesMode::Medium),
+            "strong" | "75" | "75%" | "high" | "heavy" => Some(ScanlinesMode::Strong),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ScanlinesMode::Off => "Off",
+            ScanlinesMode::Light => "Light (25%)",
+            ScanlinesMode::Medium => "Medium (50%)",
+            ScanlinesMode::Strong => "Strong (75%)",
+        }
+    }
+
+    pub const fn darken_alpha(self) -> f32 {
+        match self {
+            ScanlinesMode::Off => 0.0,
+            ScanlinesMode::Light => 0.25,
+            ScanlinesMode::Medium => 0.50,
+            ScanlinesMode::Strong => 0.75,
+        }
+    }
+
+    pub const fn keep_num_256(self) -> u32 {
+        match self {
+            ScanlinesMode::Off => 256,
+            ScanlinesMode::Light => 192,
+            ScanlinesMode::Medium => 128,
+            ScanlinesMode::Strong => 64,
+        }
+    }
+}
+
 pub enum GuiAction {
     InsertDisc(PathBuf),
     OpenDisc(PathBuf),
@@ -310,19 +592,32 @@ pub enum GuiAction {
     Exit,
     SetProfile(InputProfile),
     SetInputDevice(InputDeviceMode),
+    SetCrosshair(crate::mcd212::CrosshairMode),
+    CycleCrosshair,
     SetMouseSensitivity(f32),
+    SetPadSpeed(crate::input_script::PadSpeed),
+    CyclePadSpeed,
+    SetGamepadButton(GamepadAction, GamepadButton),
     ReloadControls,
     ToggleReleaseMouse,
     ToggleMute,
     VolumeUp,
     VolumeDown,
+    SetAudioLatency(crate::audio::AudioLatency),
     ToggleFullscreen,
+    ToggleExclusiveFullscreen,
+    ToggleDeinterlace,
+    SetScaleMode(ScaleMode),
+    SetScanlines(ScanlinesMode),
+    ToggleAutoBoot,
     TakeScreenshot,
     SetVideoMode(crate::mcd212::VideoMode),
     ToggleWaitStates,
     ToggleDvc,
     ShowHelp,
     ShowAbout,
+    CheckForUpdates,
+    ToggleAutoUpdate,
     QuickSaveState,
     QuickLoadState,
     SaveState(usize),
@@ -450,32 +745,35 @@ pub fn save_bios_preference(path: &std::path::Path) {
     let _ = std::fs::write(CONFIG_FILE, lines.join("\n") + "\n");
 }
 
-pub fn load_saved_dvc() -> Option<PathBuf> {
-    if let Ok(content) = std::fs::read_to_string(CONFIG_FILE) {
-        for line in content.lines().map(str::trim) {
-            if line.starts_with('#') || line.starts_with(';') { continue; }
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("dvc_path") || k.trim().eq_ignore_ascii_case("dvc") {
-                    let p = PathBuf::from(v.trim());
-                    if p.is_file() {
-                        return Some(p);
-                    }
-                }
-            }
-        }
+fn dvc_key(board: crate::bus::BoardKind) -> &'static str {
+    match board {
+        crate::bus::BoardKind::Mono1 => "dvc_path_mono1",
+        crate::bus::BoardKind::Mono4 => "dvc_path_mono4",
     }
-    None
 }
 
-pub fn save_dvc_preference(path: &std::path::Path) {
+// Per-board key first, then the legacy shared `dvc_path`; the caller checks the ROM fits the board.
+pub fn load_saved_dvc(board: crate::bus::BoardKind) -> Option<PathBuf> {
+    let content = std::fs::read_to_string(CONFIG_FILE).ok()?;
+    let find = |names: &[&str]| {
+        content.lines().map(str::trim).filter(|l| !l.starts_with('#') && !l.starts_with(';')).find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            let p = PathBuf::from(v.trim());
+            (names.iter().any(|n| k.trim().eq_ignore_ascii_case(n)) && p.is_file()).then_some(p)
+        })
+    };
+    find(&[dvc_key(board)]).or_else(|| find(&["dvc_path", "dvc"]))
+}
+
+pub fn save_dvc_preference(board: crate::bus::BoardKind, path: &std::path::Path) {
+    let key = dvc_key(board);
     let mut lines = Vec::new();
     let mut found = false;
     if let Ok(content) = std::fs::read_to_string(CONFIG_FILE) {
         for line in content.lines() {
-            let trimmed = line.trim();
-            if let Some((k, _)) = trimmed.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("dvc_path") || k.trim().eq_ignore_ascii_case("dvc") {
-                    lines.push(format!("dvc_path={}", path.display()));
+            if let Some((k, _)) = line.trim().split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    lines.push(format!("{}={}", key, path.display()));
                     found = true;
                     continue;
                 }
@@ -487,7 +785,136 @@ pub fn save_dvc_preference(path: &std::path::Path) {
         if lines.is_empty() {
             lines.push("# OpenCDi Emulator Configuration".to_string());
         }
-        lines.push(format!("dvc_path={}", path.display()));
+        lines.push(format!("{}={}", key, path.display()));
     }
     let _ = std::fs::write(CONFIG_FILE, lines.join("\n") + "\n");
+}
+
+pub fn load_string_preference(key: &str) -> Option<String> {
+    let content = std::fs::read_to_string(CONFIG_FILE).ok()?;
+    for line in content.lines().map(str::trim) {
+        if line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn save_string_preference(key: &str, val: &str) {
+    let mut lines = Vec::new();
+    let mut found = false;
+    if let Ok(content) = std::fs::read_to_string(CONFIG_FILE) {
+        for line in content.lines() {
+            if let Some((k, _)) = line.trim().split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    lines.push(format!("{}={}", key, val));
+                    found = true;
+                    continue;
+                }
+            }
+            lines.push(line.to_string());
+        }
+    }
+    if !found {
+        if lines.is_empty() {
+            lines.push("# OpenCDi Emulator Configuration".to_string());
+        }
+        lines.push(format!("{}={}", key, val));
+    }
+    let _ = std::fs::write(CONFIG_FILE, lines.join("\n") + "\n");
+}
+
+pub fn load_bool_preference(key: &str, default: bool) -> bool {
+    match load_string_preference(key) {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
+        None => default,
+    }
+}
+
+pub fn save_bool_preference(key: &str, value: bool) {
+    save_string_preference(key, if value { "on" } else { "off" });
+}
+
+pub fn load_scale_mode() -> ScaleMode {
+    load_string_preference("scale_mode")
+        .and_then(|v| ScaleMode::from_ini_str(&v))
+        .unwrap_or_default()
+}
+
+pub fn save_scale_mode(mode: ScaleMode) {
+    save_string_preference("scale_mode", mode.as_ini_str());
+}
+
+pub fn load_scanlines_mode() -> ScanlinesMode {
+    load_string_preference("scanlines")
+        .and_then(|v| ScanlinesMode::from_ini_str(&v))
+        .unwrap_or_default()
+}
+
+pub fn save_scanlines_mode(mode: ScanlinesMode) {
+    save_string_preference("scanlines", mode.as_ini_str());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_mode_ini_round_trip() {
+        for mode in [ScaleMode::FitWindow, ScaleMode::FitHeight, ScaleMode::Integer] {
+            assert_eq!(ScaleMode::from_ini_str(mode.as_ini_str()), Some(mode));
+        }
+        assert_eq!(ScaleMode::from_ini_str("fill_height"), Some(ScaleMode::FitHeight));
+        assert_eq!(ScaleMode::from_ini_str("unknown"), None);
+    }
+
+    #[test]
+    fn scanlines_mode_ini_round_trip_and_factors() {
+        for mode in [ScanlinesMode::Off, ScanlinesMode::Light, ScanlinesMode::Medium, ScanlinesMode::Strong] {
+            assert_eq!(ScanlinesMode::from_ini_str(mode.as_ini_str()), Some(mode));
+        }
+        assert_eq!(ScanlinesMode::from_ini_str("none"), Some(ScanlinesMode::Off));
+        assert_eq!(ScanlinesMode::from_ini_str("25%"), Some(ScanlinesMode::Light));
+        assert_eq!(ScanlinesMode::from_ini_str("on"), Some(ScanlinesMode::Medium));
+        assert_eq!(ScanlinesMode::from_ini_str("75%"), Some(ScanlinesMode::Strong));
+        assert_eq!(ScanlinesMode::from_ini_str("bogus"), None);
+
+        assert_eq!(ScanlinesMode::Off.darken_alpha(), 0.0);
+        assert_eq!(ScanlinesMode::Light.darken_alpha(), 0.25);
+        assert_eq!(ScanlinesMode::Medium.darken_alpha(), 0.50);
+        assert_eq!(ScanlinesMode::Strong.darken_alpha(), 0.75);
+        assert_eq!(ScanlinesMode::Off.keep_num_256(), 256);
+        assert_eq!(ScanlinesMode::Light.keep_num_256(), 192);
+        assert_eq!(ScanlinesMode::Medium.keep_num_256(), 128);
+        assert_eq!(ScanlinesMode::Strong.keep_num_256(), 64);
+    }
+
+    #[test]
+    fn crosshair_mode_ini_round_trip() {
+        use crate::mcd212::CrosshairMode;
+        for mode in [CrosshairMode::Off, CrosshairMode::Auto, CrosshairMode::Always] {
+            assert_eq!(CrosshairMode::from_str_opt(mode.as_ini_str()), Some(mode));
+        }
+    }
+
+    #[test]
+    fn gamepad_button_ini_round_trip_and_aliases() {
+        for btn in GamepadButton::ALL {
+            assert_eq!(GamepadButton::from_ini_str(btn.as_ini_str()), Some(btn));
+            assert_eq!(btn.to_gilrs().is_none(), btn == GamepadButton::None);
+        }
+        assert_eq!(GamepadButton::from_ini_str("Cross"), Some(GamepadButton::South));
+        assert_eq!(GamepadButton::from_ini_str("Circle"), Some(GamepadButton::East));
+        assert_eq!(GamepadButton::from_ini_str("Square"), Some(GamepadButton::West));
+        assert_eq!(GamepadButton::from_ini_str("Triangle"), Some(GamepadButton::North));
+        assert_eq!(GamepadButton::from_ini_str("LB"), Some(GamepadButton::LeftTrigger));
+        assert_eq!(GamepadButton::from_ini_str("RT"), Some(GamepadButton::RightTrigger2));
+        assert_eq!(GamepadButton::from_ini_str("Disabled"), Some(GamepadButton::None));
+        assert_eq!(GamepadButton::from_ini_str("invalid"), None);
+    }
 }

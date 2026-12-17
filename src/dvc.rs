@@ -594,6 +594,23 @@ pub struct Dvc {
     pub decoder_frame_counter: u32,
     pub fps: f64,
     pub frame_accum: f64,
+    pub last_seq_width: usize,
+    pub last_seq_height: usize,
+    pub last_seq_fps: f64,
+    pub last_seq_par: f64,
+    pub video_bytes_this_vsync: usize,
+    pub video_idle_vsyncs: u32,
+    pub has_pending_frame: bool,
+    pub pending_frame_idx: usize,
+    pub pending_frame_pts: u64,
+    pub video_pts_base: u64,
+    pub video_pts_valid: bool,
+    pub min_video_pts_seen: u64,
+    pub has_min_video_pts: bool,
+    pub audio_pts_base: u64,
+    pub audio_pts_valid: bool,
+    pub audio_real_samples_decoded: u64,
+    pub audio_buffered_hint: usize,
     pub vsync_hz: f64,
     // CPU clock the cycle counts are measured in (set by the bus from the video standard).
     pub cpu_hz: u64,
@@ -686,6 +703,23 @@ impl Dvc {
             decoder_frame_counter: 0,
             fps: 25.0,
             frame_accum: 0.0,
+            last_seq_width: 0,
+            last_seq_height: 0,
+            last_seq_fps: 0.0,
+            last_seq_par: 1.0,
+            video_bytes_this_vsync: 0,
+            video_idle_vsyncs: 0,
+            has_pending_frame: false,
+            pending_frame_idx: 0,
+            pending_frame_pts: 0,
+            video_pts_base: 0,
+            video_pts_valid: false,
+            min_video_pts_seen: 0,
+            has_min_video_pts: false,
+            audio_pts_base: 0,
+            audio_pts_valid: false,
+            audio_real_samples_decoded: 0,
+            audio_buffered_hint: 0,
             vsync_hz: 50.0,
             cpu_hz: 15_000_000,
 
@@ -732,6 +766,10 @@ impl Dvc {
         self.border_color = 0xFF00_0000;
         self.has_valid_frame = false;
         self.ram2_enabled = false;
+        self.last_seq_width = 0;
+        self.last_seq_height = 0;
+        self.last_seq_fps = 0.0;
+        self.last_seq_par = 1.0;
         self.reg_write_count = 0;
         self.reg_read_count = 0;
         self.rom_read_count = 0;
@@ -755,6 +793,15 @@ impl Dvc {
         self.frames_presented_count = 0;
         self.underflow_count = 0;
         self.frame_accum = 0.0;
+        self.video_bytes_this_vsync = 0;
+        self.video_idle_vsyncs = 0;
+        self.has_pending_frame = false;
+        self.pending_frame_idx = 0;
+        self.pending_frame_pts = 0;
+        self.video_pts_base = 0;
+        self.video_pts_valid = false;
+        self.min_video_pts_seen = 0;
+        self.has_min_video_pts = false;
         self.display_timecode = 0;
         self.decoder_timecode = 0;
         self.display_frame_counter = 0;
@@ -765,6 +812,7 @@ impl Dvc {
         self.set_fmv_word(0x5A, 0);
         self.set_fmv_word(0x08, 0);
         self.set_fmv_word(0x0A, 0);
+        self.set_fmv_word(0x0C, 0x0000);
         self.set_fmv_word(0x5C, 0x0000);
     }
 
@@ -805,6 +853,8 @@ impl Dvc {
     fn reset_fma_schedule(&mut self) {
         self.fma_started = false;
         self.fma_tick_accum = 0;
+        self.audio_pts_valid = false;
+        self.audio_real_samples_decoded = 0;
         self.fma_pending = 0;
         self.fma_last_header = 0;
     }
@@ -838,7 +888,7 @@ impl Dvc {
         self.set_fmv_word(0x52, 352); // Width
         self.set_fmv_word(0x54, 240); // Height
         self.set_fmv_word(0x06, 0x23); // PRPA (4:3 PAL)
-        self.set_fmv_word(0x56, 0x0708);
+        self.set_fmv_word(0x56, 0x23); // PRPA (Display, matches decoder PRPA at 0x06)
 
         self.sync_mirrors();
     }
@@ -1300,6 +1350,7 @@ impl Dvc {
                 if value & 0x0001 != 0 { // STOP
                     self.audio_armed = false;
                     self.audio_enabled = false;
+                    self.fma_dma_seen = false;
                     self.reset_audio_parser();
                     self.set_fma_word(0x02, 0x0200);
                     self.set_fma_word(FMA_ISR, 0);
@@ -1339,6 +1390,12 @@ impl Dvc {
                     self.decoder_enabled = true;
                     self.frames_presented_count = 0;
                     self.underflow_count = 0;
+                    self.video_idle_vsyncs = 0;
+                    self.has_pending_frame = false;
+                    self.pending_frame_idx = 0;
+                    self.pending_frame_pts = 0;
+                    self.video_pts_base = 0;
+                    self.video_pts_valid = false;
                     self.display_frame_counter = 0;
                     self.decoder_frame_counter = 0;
                     self.display_timecode = 0;
@@ -1347,8 +1404,12 @@ impl Dvc {
                     self.set_fmv_word(0x5A, 0);
                     self.set_fmv_word(0x08, 0);
                     self.set_fmv_word(0x0A, 0);
+                    self.set_fmv_word(0x0C, 0x0000);
+                    self.set_fmv_word(0x5C, 0x0000);
                     if self.video_decoder.as_ref().map_or(true, |d| d.is_buffer_empty()) {
                         self.video_decoder = None;
+                        self.min_video_pts_seen = 0;
+                        self.has_min_video_pts = false;
                     }
                 }
                 if value & 0x0020 != 0 || value & 0x0040 != 0 { // CONTINUE / STEP
@@ -1363,32 +1424,17 @@ impl Dvc {
                 if value & 0x0080 != 0 { // STOP
                     // NOTE: Real DVC hardware keeps the last decoded picture in DRAM.
                     // Retaining has_valid_frame prevents black flash during scene transitions.
-                    self.video_armed = false;
-                    self.video_playing = false;
-                    self.decoder_enabled = false;
-                    self.underflow_count = 0;
-                    self.video_decoder = None;
-                    self.frames_presented_count = 0;
-                    self.frames_decoded_count = 0;
-                    self.frame_accum = 0.0;
-                    self.display_frame_counter = 0;
-                    self.decoder_frame_counter = 0;
-                    self.display_timecode = 0;
-                    self.decoder_timecode = 0;
-                    self.set_fmv_word(0x58, 0);
-                    self.set_fmv_word(0x5A, 0);
-                    self.set_fmv_word(0x08, 0);
-                    self.set_fmv_word(0x0A, 0);
-                    self.dvc_stream_fifo.clear();
-                    self.demux.clear();
-                    self.set_fmv_word(0x5C, 0x0000);
+                    self.reset_video_stream();
                 }
                 if value & 0x0100 != 0 { // RESET
                     self.reset_video_stream();
                     // The system reset also resets the stream parser and its system clock reference; audio play and arm stay as they are.
-                    self.reset_audio_parser();
-                    self.dclk = 0;
-                    self.dclk_accum = 0;
+                    // Dedicated FMA audio streams (DMA/PIO) are independent of FMV video resets and must preserve the audio clock.
+                    if !self.fma_dma_seen {
+                        self.reset_audio_parser();
+                        self.dclk = 0;
+                        self.dclk_accum = 0;
+                    }
                     self.set_fmv_word(FMV_ISR, 0);
                 }
                 if value & 0x1000 != 0 { // DEC_ON
@@ -1396,13 +1442,7 @@ impl Dvc {
                 }
                 if value & 0x2000 != 0 { // DEC_OFF
                     // NOTE: Real DVC hardware keeps the last decoded picture in DRAM.
-                    self.decoder_enabled = false;
-                    self.video_playing = false;
-                    self.underflow_count = 0;
-                    self.video_decoder = None;
-                    self.frames_presented_count = 0;
-                    self.frames_decoded_count = 0;
-                    self.frame_accum = 0.0;
+                    self.reset_video_stream();
                 }
                 if value & 0x8000 != 0 { // DMA request Video
                     self.dma_requested = true;
@@ -1469,9 +1509,23 @@ impl Dvc {
             }
         }
         if !video_data.is_empty() {
+            self.video_bytes_this_vsync += video_data.len();
+            self.video_idle_vsyncs = 0;
+            if self.frames_decoded_count == 0 {
+                for pts in [self.demux.first_video_pts, self.demux.last_video_pts].into_iter().flatten() {
+                    if !self.has_min_video_pts
+                        || (Self::pts_diff_i64(pts, self.min_video_pts_seen) < 0
+                            && Self::pts_diff_i64(pts, self.min_video_pts_seen) > -90_000)
+                    {
+                        self.min_video_pts_seen = pts;
+                        self.has_min_video_pts = true;
+                    }
+                }
+            }
             if self.video_decoder.is_none() {
                 trace!(">>> [DVC] INITIALIZING VIDEO DECODER WITH FIRST PACKET (len={})", video_data.len());
-                self.video_decoder = Some(Video::new(video_data));
+                let fb = self.fallback_seq_params();
+                self.video_decoder = Some(Video::new_with_fallback(video_data, fb.0, fb.1, fb.2, fb.3));
             } else {
                 self.video_decoder.as_mut().unwrap().append(&video_data);
             }
@@ -1481,6 +1535,12 @@ impl Dvc {
                     let h = dec.height() as u16;
                     let prpa = dec.prpa();
                     if w > 0 && h > 0 {
+                        if dec.framerate() > 0.0 {
+                            self.last_seq_width = dec.width();
+                            self.last_seq_height = dec.height();
+                            self.last_seq_fps = dec.framerate();
+                            self.last_seq_par = dec.pixel_aspect_ratio();
+                        }
                         self.set_fmv_word(0x02, w);
                         self.set_fmv_word(0x04, h);
                         self.set_fmv_word(0x06, prpa);
@@ -1493,7 +1553,7 @@ impl Dvc {
         if self.demux.program_ends > 0 {
             trace!(">>> [DVC FMV] PROGRAM END (0xB9) IN VIDEO STREAM (fma_dma_seen={})", self.fma_dma_seen);
             self.or_fmv_word(FMV_ISR, FMV_IRQ_EII | FMV_IRQ_ESI);
-            if !self.fma_dma_seen {
+            if !self.fma_dma_seen && (self.audio_enabled || self.audio_armed) {
                 self.or_fma_word(FMA_ISR, FMA_IRQ_EOI);
             }
             self.demux.program_ends = 0;
@@ -1502,8 +1562,10 @@ impl Dvc {
         // Check for program end in audio stream
         if self.fma_demux.program_ends > 0 {
             trace!(">>> [DVC FMA] PROGRAM END (0xB9) IN AUDIO STREAM");
-            self.or_fma_word(FMA_ISR, FMA_IRQ_EOI);
-            self.or_fma_word(0x02, FMA_IRQ_EOI);
+            if self.audio_enabled || self.audio_armed {
+                self.or_fma_word(FMA_ISR, FMA_IRQ_EOI);
+                self.or_fma_word(0x02, FMA_IRQ_EOI);
+            }
             self.fma_demux.program_ends = 0;
         }
 
@@ -1561,7 +1623,7 @@ impl Dvc {
     // Decode events reach the ISR and status words on the next 1/75 s tick.
     fn fma_tick(&mut self) {
         let bits = std::mem::take(&mut self.fma_pending);
-        if bits != 0 {
+        if bits != 0 && (self.audio_enabled || self.audio_armed) {
             self.or_fma_word(FMA_ISR, bits);
             if (bits & FMA_IRQ_PLAY) != 0 {
                 self.or_fma_word(0x02, FMA_IRQ_PLAY);
@@ -1632,7 +1694,8 @@ impl Dvc {
             };
             self.audio_demux(which).interval = Mp2Decoder::interval_units(f.samples as u32, f.rate);
             self.audio_sample_rate = self.mp2.last_sample_rate;
-            if !self.fma_started {
+            let first_silent_frame = !self.fma_started;
+            if first_silent_frame {
                 self.fma_started = true;
                 self.fma_pending |= FMA_IRQ_PLAY;
                 // The first frame decoded after a parser reset plays as silence.
@@ -1649,8 +1712,244 @@ impl Dvc {
                 self.fma_pending |= FMA_IRQ_DEC;
             }
             self.audio_out.extend(self.mp2.pcm.drain(..));
+            if !self.audio_pts_valid {
+                if let Some(fap) = self.audio_demux(which).first_audio_pts {
+                    self.audio_pts_base = fap;
+                    self.audio_pts_valid = true;
+                    self.audio_real_samples_decoded = 0;
+                }
+            }
+            if self.audio_pts_valid && !first_silent_frame {
+                self.audio_real_samples_decoded += f.samples as u64;
+            }
         }
         self.audio_demux(which).audio = audio;
+    }
+
+    fn pts_diff_i64(a: u64, b: u64) -> i64 {
+        let diff = a.wrapping_sub(b) & 0x1_FFFF_FFFF;
+        if diff >= 0x1_0000_0000 {
+            diff as i64 - 0x2_0000_0000
+        } else {
+            diff as i64
+        }
+    }
+
+    fn fallback_seq_params(&self) -> (usize, usize, f64, f64) {
+        if self.last_seq_width > 0 && self.last_seq_height > 0 {
+            (
+                self.last_seq_width,
+                self.last_seq_height,
+                if self.last_seq_fps > 0.0 { self.last_seq_fps } else { 25.0 },
+                if self.last_seq_par > 0.0 { self.last_seq_par } else { 1.0 },
+            )
+        } else {
+            (0, 0, 0.0, 0.0)
+        }
+    }
+
+    fn has_live_audio_clock(&self) -> bool {
+        // Only sync video to an audio clock belonging to the muxed FMV stream (or a standalone
+        // AV stream when FMA BGM DMA is not active), and never while FMA is in underflow.
+        self.audio_pts_valid
+            && self.audio_enabled
+            && !self.audio_stopped
+            && self.audio_real_samples_decoded > 0
+            && (!self.fma_dma_seen || self.demux.first_audio_pts.is_some())
+            && (self.fma_pending & FMA_IRQ_UNF) == 0
+    }
+
+    fn current_master_pts_90k(&self) -> Option<u64> {
+        if self.has_live_audio_clock() {
+            // Audio sample timeline: subtract queued stereo sample-frames in DVC + CDIC MPEG buffer.
+            let buffered = self.audio_out.len().saturating_add(self.audio_buffered_hint);
+            let heard_samples = self.audio_real_samples_decoded.saturating_sub(buffered as u64);
+            let ticks = (heard_samples.saturating_mul(90_000)) / 44_100;
+            return Some(self.audio_pts_base.wrapping_add(ticks) & 0x1_FFFF_FFFF);
+        }
+        match (self.demux.last_scr, self.demux.run) {
+            (Some(scr), Some(run)) => {
+                let run_90k = (run << 2) & 0x1_FFFF_FFFF;
+                let lead = Self::pts_diff_i64(run_90k, scr);
+                if (0..=5 * 90_000).contains(&lead) {
+                    Some(run_90k)
+                } else {
+                    Some(scr)
+                }
+            }
+            (Some(scr), None) => Some(scr),
+            (None, Some(run)) => Some((run << 2) & 0x1_FFFF_FFFF),
+            (None, None) => None,
+        }
+    }
+
+    fn is_pending_frame_due(&self) -> bool {
+        if !self.has_pending_frame || !self.video_pts_valid {
+            return true;
+        }
+        let fps = if self.fps > 0.0 { self.fps } else { 25.0 };
+        if let Some(master_pts) = self.current_master_pts_90k() {
+            let diff = Self::pts_diff_i64(self.pending_frame_pts, master_pts);
+            let frame_ticks = (90_000.0 / fps).round() as i64;
+            let lead_threshold = if self.has_live_audio_clock() {
+                (frame_ticks * 3) / 4
+            } else {
+                // Without live audio, SCR trails PES video PTS by ~250-415ms (VBV mux lead);
+                // only hold genuinely large pre-roll gaps (> 500ms) so FF/REW scan bursts never stall.
+                45_000
+            };
+            if diff.abs() < 5 * 90_000 && diff > lead_threshold {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn cache_sequence_params(&mut self) {
+        if let Some(ref decoder) = self.video_decoder {
+            if decoder.has_sequence_header && decoder.width() > 0 && decoder.height() > 0 {
+                self.last_seq_width = decoder.width();
+                self.last_seq_height = decoder.height();
+                self.last_seq_fps = decoder.framerate();
+                self.last_seq_par = decoder.pixel_aspect_ratio();
+                if self.last_seq_fps > 0.0 {
+                    self.fps = self.last_seq_fps;
+                }
+            }
+        }
+    }
+
+    fn present_decoded_frame(&mut self, frame_idx: usize) -> bool {
+        let (decoded_w, decoded_h, decoded_prpa, gop_seen, seq_seen, gop_tc, disp_pic_info, dec_pic_info) = {
+            let Some(ref mut decoder) = self.video_decoder else {
+                return false;
+            };
+            self.frame_accum = (self.frame_accum - 1.0).max(0.0).min(1.0);
+            self.frames_decoded_count += 1;
+            self.frames_presented_count += 1;
+            let gop_seen = decoder.take_gop_seen();
+            let seq_seen = decoder.take_sequence_seen();
+            let gop_tc = decoder.take_gop_timecode();
+            if self.frames_decoded_count % 30 == 1 {
+                trace!(">>> [DVC] DECODED MPEG FRAME #{} (idx={})", self.frames_decoded_count, frame_idx);
+            }
+            let decoded_w = decoder.width();
+            let decoded_h = decoder.height();
+            let decoded_prpa = decoder.prpa();
+            let target_w = (decoded_w as usize).min(FB_MAX_W).max(1);
+            let target_h = (decoded_h as usize).min(FB_MAX_H).max(1);
+            let disp_frame = decoder.frame(frame_idx);
+            let disp_pic_info: u16 = ((disp_frame.temporal_reference & 0x03FF) << 2)
+                | ((disp_frame.picture_type as u16) & 0x0003);
+            let dec_raw: u16 = ((decoder.temporal_reference & 0x03FF) << 2)
+                | ((decoder.picture_type as u16) & 0x0003);
+            let dec_pic_info: u16 = if dec_raw != 0 { dec_raw } else { disp_pic_info };
+            disp_frame.write_rgb_scaled(&mut *self.framebuffer, target_w, target_h);
+            self.video_width = target_w;
+            self.video_height = target_h;
+            self.has_valid_frame = true;
+            (decoded_w, decoded_h, decoded_prpa, gop_seen, seq_seen, gop_tc, disp_pic_info, dec_pic_info)
+        };
+
+        self.underflow_count = 0;
+        // Update frame geometry & timing registers
+        self.set_fmv_word(0x02, decoded_w as u16);
+        self.set_fmv_word(0x04, decoded_h as u16);
+        self.set_fmv_word(0x52, decoded_w as u16);
+        self.set_fmv_word(0x54, decoded_h as u16);
+        self.set_fmv_word(0x06, decoded_prpa); // PRPA (Decoder)
+        self.set_fmv_word(0x56, decoded_prpa); // PRPA (Display)
+
+        // Synchronize with embedded MPEG-1 GOP timecode if present, otherwise advance by 1 frame
+        if let Some(tc) = gop_tc {
+            let fps = if self.fps > 0.0 { self.fps.round() as u32 } else { 25 };
+            let pictures = tc & 0x3F;
+            let seconds = (tc >> 6) & 0x3F;
+            let minutes = (tc >> 16) & 0x3F;
+            let hours = (tc >> 22) & 0x1F;
+            let frame_count = ((hours * 3600 + minutes * 60 + seconds) * fps) + pictures;
+            self.display_frame_counter = frame_count;
+            self.decoder_frame_counter = frame_count;
+            self.display_timecode = tc;
+            self.decoder_timecode = tc;
+            let sec_pic = (tc & 0xFFFF) as u16;
+            let hr_min = (tc >> 16) as u16;
+            self.set_fmv_word(0x58, sec_pic);
+            self.set_fmv_word(0x5A, hr_min);
+            self.set_fmv_word(0x08, sec_pic);
+            self.set_fmv_word(0x0A, hr_min);
+        } else {
+            self.advance_display_timecode();
+            self.advance_decoder_timecode();
+        }
+
+        // CL450 Display/Decoder Picture Info: bits 11:2 = temporal_reference, bits 1:0 = picture_coding_type (1=I,2=P,3=B)
+        self.set_fmv_word(0x5C, disp_pic_info);
+        self.set_fmv_word(0x0C, dec_pic_info);
+
+        // Set FMV ISR bits
+        self.or_fmv_word(FMV_ISR, FMV_IRQ_PIC);
+        if gop_seen || self.frames_presented_count == 1 {
+            self.or_fmv_word(FMV_ISR, FMV_IRQ_GOP);
+        }
+        if seq_seen || self.frames_presented_count == 1 {
+            self.or_fmv_word(FMV_ISR, FMV_IRQ_SEQ);
+        }
+        true
+    }
+
+    fn try_decode_synced_frame(&mut self) -> Option<usize> {
+        let fb = self.fallback_seq_params();
+        let should_flush = !self.video_playing
+            && !self.video_armed
+            && self.decoder_enabled
+            && self.video_idle_vsyncs >= 3;
+        if !self.has_pending_frame {
+            let decoded_idx = {
+                let decoder = self.video_decoder.as_mut()?;
+                decoder.set_fallback_sequence(fb.0, fb.1, fb.2, fb.3);
+                decoder.decode_with_flush(should_flush)?
+            };
+            self.cache_sequence_params();
+            let fps = if self.fps > 0.0 { self.fps } else { 25.0 };
+            if !self.video_pts_valid {
+                if let Some(base) = if self.has_min_video_pts {
+                    Some(self.min_video_pts_seen)
+                } else {
+                    self.demux.first_video_pts
+                } {
+                    self.video_pts_base = base;
+                    self.video_pts_valid = true;
+                }
+            }
+            let frame_pts = if self.video_pts_valid {
+                let ticks = ((self.frames_presented_count as f64) * 90_000.0 / fps).round() as u64;
+                self.video_pts_base.wrapping_add(ticks) & 0x1_FFFF_FFFF
+            } else {
+                0
+            };
+            self.has_pending_frame = true;
+            self.pending_frame_idx = decoded_idx;
+            self.pending_frame_pts = frame_pts;
+        }
+
+        let fps = if self.fps > 0.0 { self.fps } else { 25.0 };
+        if !should_flush && !self.is_pending_frame_due() {
+            self.frame_accum = 1.0;
+            return None;
+        }
+        if !should_flush && self.video_pts_valid && self.has_live_audio_clock() {
+            if let Some(master_pts) = self.current_master_pts_90k() {
+                let diff = Self::pts_diff_i64(self.pending_frame_pts, master_pts);
+                let frame_ticks = (90_000.0 / fps).round() as i64;
+                if diff.abs() < 5 * 90_000 && diff < -(frame_ticks * 3) / 2 {
+                    self.frame_accum = (self.frame_accum + 1.0).min(2.0);
+                }
+            }
+        }
+
+        self.has_pending_frame = false;
+        Some(self.pending_frame_idx)
     }
 
     pub fn on_vsync(&mut self) {
@@ -1668,93 +1967,41 @@ impl Dvc {
         }
 
         // Fractional frame presentation
+        if self.video_bytes_this_vsync == 0 && self.dvc_stream_fifo.is_empty() {
+            self.video_idle_vsyncs = self.video_idle_vsyncs.saturating_add(1);
+        } else {
+            self.video_idle_vsyncs = 0;
+        }
+        self.video_bytes_this_vsync = 0;
+
         let fps = if self.fps > 0.0 { self.fps } else { 25.0 };
         let vsync_hz = if self.vsync_hz > 0.0 { self.vsync_hz } else { 50.0 };
         if self.video_playing {
             self.frame_accum += fps / vsync_hz;
+        } else if self.decoder_enabled
+            && !self.video_armed
+            && self.video_idle_vsyncs >= 3
+            && self.frames_decoded_count == 0
+            && self.video_decoder.is_some()
+        {
+            self.frame_accum = 1.0;
         } else {
             self.frame_accum = 0.0;
         }
 
-        if self.frame_accum >= 1.0 {
-            let mut decoded_w = 0;
-            let mut decoded_h = 0;
-            let mut decoded_prpa = 0x0023;
+        if self.has_pending_frame && !self.is_pending_frame_due() {
+            self.frame_accum = 1.0;
+        }
+        if self.frame_accum >= 1.0 && (!self.has_pending_frame || self.is_pending_frame_due()) {
             let mut got_frame = false;
-            let mut gop_seen = false;
-            let mut seq_seen = false;
-            let mut gop_tc = None;
-            if let Some(ref mut decoder) = self.video_decoder {
-                if let Some(frame_idx) = decoder.decode() {
-                    self.frame_accum = (self.frame_accum - 1.0).max(0.0).min(1.0);
-                    self.frames_decoded_count += 1;
-                    self.frames_presented_count += 1;
-                    gop_seen = decoder.take_gop_seen();
-                    seq_seen = decoder.take_sequence_seen();
-                    gop_tc = decoder.take_gop_timecode();
-                    if self.frames_decoded_count % 30 == 1 {
-                        trace!(">>> [DVC] DECODED MPEG FRAME #{} (idx={})", self.frames_decoded_count, frame_idx);
-                    }
-                    decoded_w = decoder.width();
-                    decoded_h = decoder.height();
-                    decoded_prpa = decoder.prpa();
-                    let target_w = (decoded_w as usize).min(FB_MAX_W).max(1);
-                    let target_h = (decoded_h as usize).min(FB_MAX_H).max(1);
-                    decoder.frame(frame_idx).write_rgb_scaled(&mut *self.framebuffer, target_w, target_h);
-                    self.video_width = target_w;
-                    self.video_height = target_h;
-                    self.has_valid_frame = true;
-                    got_frame = true;
-                } else {
-                    self.frame_accum = self.frame_accum.min(1.5);
-                }
+            if let Some(frame_idx) = self.try_decode_synced_frame() {
+                got_frame = self.present_decoded_frame(frame_idx);
+            } else if self.video_decoder.is_some() {
+                self.frame_accum = self.frame_accum.min(1.5);
             }
 
             if got_frame {
-                self.underflow_count = 0;
-                // Update frame geometry & timing registers
-                self.set_fmv_word(0x02, decoded_w as u16);
-                self.set_fmv_word(0x04, decoded_h as u16);
-                self.set_fmv_word(0x52, decoded_w as u16);
-                self.set_fmv_word(0x54, decoded_h as u16);
-                self.set_fmv_word(0x06, decoded_prpa);  // PRPA (Decoder)
-                self.set_fmv_word(0x56, 1800);  // Frame rate ratio
-
-                // Synchronize with embedded MPEG-1 GOP timecode if present, otherwise advance by 1 frame
-                if let Some(tc) = gop_tc {
-                    let fps = if self.fps > 0.0 { self.fps.round() as u32 } else { 25 };
-                    let pictures = tc & 0x3F;
-                    let seconds = (tc >> 6) & 0x3F;
-                    let minutes = (tc >> 16) & 0x3F;
-                    let hours = (tc >> 22) & 0x1F;
-                    let frame_count = ((hours * 3600 + minutes * 60 + seconds) * fps) + pictures;
-                    self.display_frame_counter = frame_count;
-                    self.decoder_frame_counter = frame_count;
-                    self.display_timecode = tc;
-                    self.decoder_timecode = tc;
-                    let sec_pic = (tc & 0xFFFF) as u16;
-                    let hr_min = (tc >> 16) as u16;
-                    self.set_fmv_word(0x58, sec_pic);
-                    self.set_fmv_word(0x5A, hr_min);
-                    self.set_fmv_word(0x08, sec_pic);
-                    self.set_fmv_word(0x0A, hr_min);
-                } else {
-                    self.advance_display_timecode();
-                    self.advance_decoder_timecode();
-                }
-
-                // Display status: active picture
-                self.set_fmv_word(0x5C, 0x0001);
-
-                // Set FMV ISR bits
-                self.or_fmv_word(FMV_ISR, FMV_IRQ_PIC);
-                if gop_seen || self.frames_presented_count == 1 {
-                    self.or_fmv_word(FMV_ISR, FMV_IRQ_GOP);
-                }
-                if seq_seen || self.frames_presented_count == 1 {
-                    self.or_fmv_word(FMV_ISR, FMV_IRQ_SEQ);
-                }
-            } else if self.frames_decoded_count > 0 && (self.video_playing || self.video_armed) {
+            } else if !self.has_pending_frame && self.frames_decoded_count > 0 && (self.video_playing || self.video_armed) {
                 let sequence_ended = self
                     .video_decoder
                     .as_mut()
@@ -1769,10 +2016,15 @@ impl Dvc {
 
                 if sequence_ended {
                     trace!(">>> [DVC] END OF SEQUENCE (seq_end) after {} frames", self.frames_decoded_count);
-                    self.or_fmv_word(FMV_ISR, FMV_IRQ_EOD | FMV_IRQ_ESI);
-                    if !self.fma_dma_seen {
+                    let mut irqs = FMV_IRQ_EOD | FMV_IRQ_ESI;
+                    if buffer_drained {
+                        irqs |= FMV_IRQ_NDAT;
+                    }
+                    self.or_fmv_word(FMV_ISR, irqs);
+                    if !self.fma_dma_seen && (self.audio_enabled || self.audio_armed) {
                         self.or_fma_word(FMA_ISR, FMA_IRQ_EOI);
                     }
+                    self.set_fmv_word(0x0C, 0x0000);
                     self.set_fmv_word(0x5C, 0x0000); // Return display status to idle
                     self.video_playing = false;
                     self.video_armed = false;
@@ -1835,8 +2087,10 @@ impl Dvc {
             out.fill(crate::mcd212::fixed_color_out(0xFF00_0000));
             return;
         }
-        out.fill(self.border_color);
-        let [pos_y, pos_x, raw_win_h, raw_win_w, off_y, off_x] = self.window.map(usize::from);
+        out.fill(crate::mcd212::fixed_color_out(0xFF00_0000));
+        let raw_pos_y = self.window[0] as i16 as isize;
+        let raw_pos_x = self.window[1] as i16 as isize;
+        let [_, _, raw_win_h, raw_win_w, off_y, off_x] = self.window.map(usize::from);
         let (pic_w, pic_h) = (self.video_width, self.video_height);
         // The window is clipped to the decoded picture (mv_window adapts its size the same way).
         let off_x = off_x.min(pic_w);
@@ -1845,25 +2099,33 @@ impl Dvc {
         let win_h = raw_win_h.min(pic_h.saturating_sub(off_y));
 
         // When WIN_W/WIN_H are unconstrained (0x7FFF sentinel) or when an origin position would
-        // push the video off-screen (such as Brain Dead 13's (384, 240) centering formula on -1 dimensions),
-        // fallback to standard centered full-screen placement.
-        let mut pos_x = pos_x;
-        let mut pos_y = pos_y;
-        if raw_win_w >= 0x7FFF || pos_x + win_w > 384 {
-            pos_x = (384usize.saturating_sub(pic_w)) / 2;
-        }
+        // push the video completely off-screen (such as Brain Dead 13's (384, 240) centering formula on -1 dimensions),
+        // fallback to standard centered full-screen placement. Otherwise allow negative signed offsets
+        // (e.g. mv_pos y=-8) and clip visible rows/columns cleanly.
+        let pos_x = if raw_win_w >= 0x7FFF || raw_pos_x >= 384 || raw_pos_x + (win_w as isize) <= 0 {
+            (384isize - pic_w as isize).max(0) / 2
+        } else {
+            raw_pos_x
+        };
         let total_active = if self.vsync_hz < 55.0 { 280 } else { 240 };
-        if raw_win_h >= 0x7FFF || pos_y + win_h > total_active {
-            pos_y = (total_active.saturating_sub(pic_h)) / 2;
-        }
+        let pos_y = if raw_win_h >= 0x7FFF || raw_pos_y >= total_active as isize || raw_pos_y + (win_h as isize) <= 0 {
+            (total_active as isize - pic_h as isize).max(0) / 2
+        } else {
+            raw_pos_y
+        };
 
-        if active_line < pos_y || active_line >= pos_y + win_h {
+        let active_y = active_line as isize;
+        if active_y < pos_y || active_y >= pos_y + (win_h as isize) {
             return;
         }
-        let row = (off_y + active_line - pos_y) * pic_w + off_x;
+        let row = (off_y + (active_y - pos_y) as usize) * pic_w + off_x;
         // One picture pixel per normal-resolution pixel, so two high-resolution pixels each; no scaling.
         for col in 0..win_w {
-            let x = (pos_x + col) * 2;
+            let dst_x = pos_x + col as isize;
+            if dst_x < 0 {
+                continue;
+            }
+            let x = (dst_x as usize) * 2;
             if x + 1 >= 768 {
                 break;
             }
@@ -1884,6 +2146,10 @@ opencdi::impl_state!(Dvc {
     total_cycles, dclk, dclk_accum, timer_accum, timer_counter,
     video_playing, video_armed, decoder_enabled, audio_armed, audio_enabled, vcd_pixel_clock_13_5,
     display_timecode, decoder_timecode, display_frame_counter, decoder_frame_counter, fps, frame_accum, vsync_hz,
+    last_seq_width, last_seq_height, last_seq_fps, last_seq_par,
+    video_bytes_this_vsync, video_idle_vsyncs, has_pending_frame, pending_frame_idx, pending_frame_pts,
+    video_pts_base, video_pts_valid, min_video_pts_seen, has_min_video_pts,
+    audio_pts_base, audio_pts_valid, audio_real_samples_decoded, audio_buffered_hint,
     dvc_stream_fifo, fma_stream_fifo, transfer_for_fma, fma_dma_seen, dma_requested, framebuffer, window, border_color,
     demux, fma_demux, mp2, audio_sample_rate, audio_out,
     video_decoder, video_width, video_height, frames_decoded_count, frames_presented_count, vsync_counter,
@@ -2287,6 +2553,169 @@ mod timing_tests {
         assert!(d.fma_stream_fifo.is_empty() && d.audio_out.is_empty());
         assert!(!d.fma_started && d.audio_enabled && d.dclk == 0);
     }
+
+    #[test]
+    fn system_reset_preserves_dedicated_fma_audio_stream() {
+        let mut d = Dvc::new();
+        d.audio_enabled = true;
+        d.fma_started = true;
+        for &b in &silent_frame() {
+            d.push_fma_stream_byte(b);
+        }
+        d.audio_out.push_back((0.5, 0.5));
+        d.dclk = 1234;
+        d.set_fmv_word(FMV_SYSCMD, 0x0100);
+        d.handle_fmv_write(FMV_SYSCMD);
+        assert!(d.fma_dma_seen);
+        assert!(!d.fma_stream_fifo.is_empty());
+        assert_eq!(d.audio_out.len(), 1);
+        assert!(d.fma_started && !d.audio_stopped && d.audio_enabled);
+        assert_eq!(d.dclk, 1234);
+    }
+
+    #[test]
+    fn video_end_does_not_latch_fma_eoi_when_audio_is_stopped() {
+        // Video-only ISO program end (0xB9) while FMA is stopped/unarmed must notify FMV only.
+        let mut d = Dvc::new();
+        assert!(!d.audio_enabled && !d.audio_armed);
+        d.demux.program_ends = 1;
+        d.process_stream();
+        assert_ne!(d.get_fmv_word(FMV_ISR) & (FMV_IRQ_EII | FMV_IRQ_ESI), 0);
+        assert_eq!(d.get_fma_word(FMA_ISR) & FMA_IRQ_EOI, 0);
+
+        // Video sequence_end (0xB7) while FMA is stopped must also leave FMA_ISR clean so a later
+        // SetStt enabling FMA_IER before starting audio does not fire a spurious FMA interrupt.
+        d.acknowledge_fmv_isr();
+        let mut es = vec![0, 0, 1, 0xB3, 0x01, 0x00, 0x10, 0x13, 0xFF, 0xFF, 0xE0, 0x00];
+        es.extend(std::iter::repeat(0).take(32));
+        es.extend([0, 0, 1, 0x00, 0x00, 0x08, 0xFF, 0xF8, 0x90, 0x00]);
+        es.extend([0, 0, 1, 0x01, 0x08, 0x00, 0x00, 0x00]);
+        es.extend([0, 0, 1, 0xB7]);
+        d.video_decoder = Some(Video::new(es));
+        d.video_playing = true;
+        d.video_armed = true;
+        d.decoder_enabled = true;
+        d.frames_decoded_count = 1;
+        for _ in 0..4 {
+            d.on_vsync();
+        }
+        assert_ne!(d.get_fmv_word(FMV_ISR) & (FMV_IRQ_EOD | FMV_IRQ_ESI), 0);
+        assert_eq!(d.get_fma_word(FMA_ISR) & FMA_IRQ_EOI, 0);
+        d.set_fma_word(FMA_IER, FMA_IRQ_EOI);
+        assert!(!d.irq_pending());
+
+        // When FMA is armed/playing interleaved audio (!fma_dma_seen), program end still signals EOI.
+        let mut d_av = dvc();
+        d_av.demux.program_ends = 1;
+        d_av.process_stream();
+        assert_ne!(d_av.get_fma_word(FMA_ISR) & FMA_IRQ_EOI, 0);
+    }
+
+    fn video_packet(pts: Option<u64>, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        match pts {
+            Some(t) => body.extend_from_slice(&[
+                0x21 | (((t >> 30) & 7) as u8) << 1,
+                (t >> 22) as u8,
+                0x01 | (((t >> 15) & 0x7F) as u8) << 1,
+                (t >> 7) as u8,
+                0x01 | ((t & 0x7F) as u8) << 1,
+            ]),
+            None => body.push(0x0F),
+        }
+        body.extend_from_slice(payload);
+        let mut p = vec![0, 0, 1, 0xE0];
+        p.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        p.extend_from_slice(&body);
+        p
+    }
+
+    #[test]
+    fn play_preserves_preroll_video_pts_base_for_buffered_stream() {
+        let mut seq = vec![0, 0, 1, 0xB3, 0x01, 0x00, 0x10, 0x13, 0xFF, 0xFF, 0xE0, 0x00];
+        seq.extend(std::iter::repeat(0).take(32));
+        let pic = |t: u8| {
+            vec![
+                0, 0, 1, 0x00, 0x00, t << 3, 0xFF, 0xF8, 0x90, 0x00,
+                0, 0, 1, 0x01, 0x08, 0x00, 0x00, 0x00,
+            ]
+        };
+        let mut first_es = seq;
+        first_es.extend([0, 0, 1, 0xB8, 0x00, 0x08, 0x00, 0x00]);
+        first_es.extend(pic(1));
+
+        let mut d = Dvc::new();
+        d.dvc_stream_fifo.extend_from_slice(&pack(60_000, 3528));
+        d.dvc_stream_fifo.extend_from_slice(&video_packet(Some(69_596), &first_es));
+        d.dvc_stream_fifo.extend_from_slice(&video_packet(Some(116_396), &pic(2)));
+        d.process_stream();
+        assert_eq!(d.min_video_pts_seen, 69_596);
+
+        // PLAY arrives while pre-rolled stream is already buffered: min_video_pts_seen must survive.
+        d.set_fmv_word(FMV_SYSCMD, 0x0008);
+        d.handle_fmv_write(FMV_SYSCMD);
+        assert!(d.has_min_video_pts && d.min_video_pts_seen == 69_596);
+
+        let mut tail = pic(2);
+        tail.extend([0, 0, 1, 0xB8, 0x00, 0x08, 0x00, 0x00]);
+        d.dvc_stream_fifo.extend_from_slice(&video_packet(Some(123_596), &tail));
+        d.process_stream();
+        d.frame_accum = 1.0;
+        d.on_vsync();
+
+        assert!(d.video_pts_valid);
+        assert_eq!(d.video_pts_base, 69_596);
+        assert_eq!(d.frames_presented_count, 1);
+    }
+
+    #[test]
+    fn scr_master_clock_advances_free_running_during_vbv_drain() {
+        let mut d = Dvc::new();
+        d.dvc_stream_fifo.extend_from_slice(&pack(513_600, 3528));
+        d.process_stream();
+        d.video_pts_valid = true;
+        d.has_pending_frame = true;
+        d.pending_frame_pts = 573_596; // +59_996 ticks (~667 ms) VBV lead after last video pack
+
+        assert!(!d.is_pending_frame_due(), "frame >500ms ahead of SCR must hold initially");
+        let step = (d.cpu_hz / 100) as u32;
+        for _ in 0..70 {
+            d.tick(step);
+        }
+        assert!(
+            d.is_pending_frame_due(),
+            "free-running SCR STC must advance across silent audio-only tail sectors so buffered VBV frames drain"
+        );
+    }
+
+    #[test]
+    fn display_prpa_matches_decoder_prpa_not_frame_rate_ratio() {
+        // CL450 byte offset 0x56 (word 0x2B) is Display PRPA (matching Decoder PRPA at 0x06),
+        // while Frame Rate Ratio (1800 = 0x0708) lives at word 0x56 (byte offset 0xAC).
+        // Leaving 0x0708 in byte 0x56 makes vmpega.rom see a permanent picture-rate mismatch
+        // (0x08 != 0x03) and emit spurious 0x0200 video-start bits on stream end (BrainDead 13).
+        let mut d = Dvc::new();
+        assert_eq!(d.get_fmv_word(0x06), 0x0023);
+        assert_eq!(d.get_fmv_word(0x56), 0x0023);
+        assert_eq!(d.get_fmv_word(0xAC), 1800);
+
+        let mut es = vec![0, 0, 1, 0xB3, 0x01, 0x00, 0x10, 0x83, 0xFF, 0xFF, 0xE0, 0x00];
+        es.extend(std::iter::repeat(0).take(32));
+        es.extend([0, 0, 1, 0x00, 0x00, 0x08, 0xFF, 0xF8, 0x90, 0x00]);
+        es.extend([0, 0, 1, 0x01, 0x08, 0x00, 0x00, 0x00]);
+        d.video_decoder = Some(Video::new(es));
+        d.cache_sequence_params();
+        d.decoder_enabled = true;
+        d.video_playing = false;
+        for _ in 0..3 {
+            d.on_vsync();
+        }
+
+        assert_eq!(d.frames_presented_count, 1);
+        assert_eq!(d.get_fmv_word(0x06), 0x0083);
+        assert_eq!(d.get_fmv_word(0x56), 0x0083);
+        assert_eq!(d.get_fmv_word(0xAC), 1800);
+    }
 }
 
 #[cfg(test)]
@@ -2365,5 +2794,188 @@ mod impeg_tests {
         d.write_word(0xE0420C, 0x0A3F);
         let g = d.audio_gains().unwrap();
         assert!((g[0] - 0.1).abs() < 1e-4 && g[1] == 0.0 && g[2] == 1.0 && g[3] == 0.0);
+    }
+}
+
+#[cfg(test)]
+mod trick_and_sync_tests {
+    use super::*;
+
+    #[test]
+    fn live_audio_clock_tracks_decoded_samples_minus_buffered_hint() {
+        let mut d = Dvc::new();
+        assert!(!d.has_live_audio_clock());
+        assert_eq!(d.current_master_pts_90k(), None);
+        d.audio_pts_valid = true;
+        d.audio_enabled = true;
+        d.audio_stopped = false;
+        d.audio_pts_base = 90_000;
+        d.audio_real_samples_decoded = 44_100; // +1s -> 180_000 in 90kHz
+        assert!(d.has_live_audio_clock());
+        assert_eq!(d.current_master_pts_90k(), Some(180_000));
+        // Subtract queued CDIC audio sample-frames (4_410 frames = 100ms = 9_000 ticks).
+        d.audio_buffered_hint = 4_410;
+        assert_eq!(d.current_master_pts_90k(), Some(171_000));
+    }
+
+    #[test]
+    fn paused_idle_flush_waits_for_three_idle_vsyncs_before_flushing_single_frame() {
+        let mut d = Dvc::new();
+        d.decoder_enabled = true;
+        d.video_playing = false;
+        let mut es = vec![0, 0, 1, 0xB3, 0x01, 0x00, 0x10, 0x13, 0xFF, 0xFF, 0xE0, 0x00];
+        es.extend(std::iter::repeat(0).take(32));
+        es.extend([0, 0, 1, 0x00, 0x00, 0x08, 0xFF, 0xF8, 0x90, 0x00]);
+        es.extend([0, 0, 1, 0x01, 0x08, 0x00, 0x00, 0x00]);
+        d.video_decoder = Some(Video::new(es));
+        d.cache_sequence_params();
+
+        // First two idle vsyncs must not flush a potentially incomplete buffered frame.
+        d.on_vsync();
+        d.on_vsync();
+        assert_eq!(d.frames_decoded_count, 0);
+        assert_eq!(d.frames_presented_count, 0);
+
+        // Third idle vsync flushes and displays the buffered still/seek frame even while paused.
+        d.on_vsync();
+        assert_eq!(d.frames_decoded_count, 1);
+        assert_eq!(d.frames_presented_count, 1);
+    }
+
+    #[test]
+    fn pending_frame_hold_does_not_fire_eod_or_ndat() {
+        let mut d = Dvc::new();
+        d.video_playing = true;
+        d.video_armed = true;
+        d.decoder_enabled = true;
+        d.frames_decoded_count = 1;
+        d.video_pts_valid = true;
+        d.video_pts_base = 90_000;
+        d.frames_presented_count = 10; // frame PTS = 90_000 + 36_000 = 126_000
+        d.demux.last_scr = Some(45_000); // lead > 45_000 so is_pending_frame_due() is false
+        d.has_pending_frame = true;
+        d.pending_frame_idx = 0;
+        d.pending_frame_pts = 126_000;
+        let mut v = Video::new(Vec::new());
+        v.sequence_end_seen = true; // simulate 0xB7 waiting behind the held frame
+        d.video_decoder = Some(v);
+        d.frame_accum = 1.0;
+
+        d.on_vsync();
+
+        assert!(d.video_playing, "holding a pending frame must not terminate playback");
+        assert!(d.video_armed);
+        assert_eq!(d.underflow_count, 0);
+        assert_eq!(d.get_fmv_word(FMV_ISR) & (FMV_IRQ_EOD | FMV_IRQ_ESI | FMV_IRQ_NDAT), 0);
+    }
+
+    #[test]
+    fn get_scanline_clips_negative_signed_pos_and_preserves_bd13_fallback() {
+        let mut d = Dvc::new();
+        d.vsync_hz = 50.0;
+        d.has_valid_frame = true;
+        d.video_width = 320;
+        d.video_height = 200;
+        for row in 0..200 {
+            d.framebuffer[row * 320..(row + 1) * 320].fill(0xFF00_0000 | (row as u32 + 1));
+        }
+
+        // Case 1: signed negative mv_pos (x=32, y=-8 as 0xFFF8), as used by Tetsuo Gaiden.
+        d.window = [0xFFF8, 32, 200, 320, 0, 0];
+        let mut out = [0u32; 768];
+        let mut present = [false; 768];
+        d.get_scanline(0, &mut out, &mut present);
+        assert!(present[64]);
+        assert_eq!(out[64], 0xFF00_0009, "active_line 0 at pos_y=-8 must sample row 8");
+        d.get_scanline(191, &mut out, &mut present);
+        assert!(present[64]);
+        assert_eq!(out[64], 0xFF00_00C8, "active_line 191 at pos_y=-8 must sample row 199");
+        d.get_scanline(192, &mut out, &mut present);
+        assert!(!present[64], "active_line 192 is past bottom of clipped -8..192 window");
+
+        // Case 2: Brain Dead 13 off-screen positive sentinel (384, 280) still falls back to centered placement.
+        d.window = [280, 384, 200, 320, 0, 0];
+        d.get_scanline(40, &mut out, &mut present); // centered y = (280-200)/2 = 40, x = (384-320)/2 = 32
+        assert!(present[64] && out[64] == 0xFF00_0001);
+    }
+
+    #[test]
+    fn fmv_picture_info_register_0x5c_exposes_temporal_reference_and_type() {
+        let mut es = vec![0, 0, 1, 0xB3, 0x01, 0x00, 0x10, 0x13, 0xFF, 0xFF, 0xE0, 0x00];
+        es.extend(std::iter::repeat(0).take(32));
+        es.extend([0, 0, 1, 0xB8, 0x00, 0x08, 0x00, 0x00]); // GOP
+        let add_pic = |buf: &mut Vec<u8>, tref: u16, ptype: u8| {
+            let b0 = ((tref >> 2) & 0xFF) as u8;
+            let b1 = (((tref & 0x03) as u8) << 6) | ((ptype & 0x07) << 3);
+            buf.extend([0, 0, 1, 0x00, b0, b1, 0xFF, 0xF8, 0x90, 0x00]);
+            buf.extend([0, 0, 1, 0x01, 0x08, 0x00, 0x00, 0x00]);
+        };
+        add_pic(&mut es, 2, 1); // I (tref=2)
+        add_pic(&mut es, 5, 2); // P (tref=5)
+        add_pic(&mut es, 3, 3); // B (tref=3)
+        add_pic(&mut es, 4, 3); // B (tref=4)
+        add_pic(&mut es, 8, 2); // P (tref=8)
+        es.extend([0, 0, 1, 0xB7]);
+
+        let mut d = Dvc::new();
+        d.video_playing = true;
+        d.decoder_enabled = true;
+        let mut v = Video::new(es);
+        let mut observed = Vec::new();
+        while let Some(idx) = v.decode() {
+            d.video_decoder = Some(v);
+            assert!(d.present_decoded_frame(idx));
+            observed.push(d.get_fmv_word(0x5C));
+            v = d.video_decoder.take().unwrap();
+        }
+        assert_eq!(
+            observed,
+            vec![(2 << 2) | 1, (3 << 2) | 3, (4 << 2) | 3, (5 << 2) | 2, (8 << 2) | 2]
+        );
+
+        d.reset();
+        assert_eq!(d.get_fmv_word(0x5C), 0);
+        assert_eq!(d.get_fmv_word(0x0C), 0);
+    }
+
+    #[test]
+    fn sequence_end_with_drained_fifo_raises_both_eod_and_ndat() {
+        // CDI_VCD.APP requires both MV_TRIG_EOI (FMV_IRQ_EII) and MV_TRIG_UNF (FMV_IRQ_NDAT)
+        // when a clip ends with Sequence End (0xB7) + Program End (0xB9) and drains the FIFO.
+        let mut es = vec![0, 0, 1, 0xB3, 0x01, 0x00, 0x10, 0x13, 0xFF, 0xFF, 0xE0, 0x00];
+        es.extend(std::iter::repeat(0).take(32));
+        es.extend([0, 0, 1, 0x00, 0x00, 0x08, 0xFF, 0xF8, 0x90, 0x00]);
+        es.extend([0, 0, 1, 0x01, 0x08, 0x00, 0x00, 0x00]);
+        es.extend([0, 0, 1, 0xB7]);
+
+        // Wrap elementary stream in an ISO 11172 System Pack + video PES packet + Program End (0xB9).
+        let pes_len = (1 + es.len()) as u16;
+        let mut ps = vec![
+            0x00, 0x00, 0x01, 0xBA, 0x21, 0x00, 0x01, 0x00, 0x01, 0x80, 0x00, 0x01,
+            0x00, 0x00, 0x01, 0xE0, (pes_len >> 8) as u8, pes_len as u8,
+            0x0F, // no STD buffer / PTS / DTS
+        ];
+        ps.extend_from_slice(&es);
+        ps.extend([0x00, 0x00, 0x01, 0xB9]);
+
+        let mut d = Dvc::new();
+        d.vsync_hz = 50.0;
+        d.decoder_enabled = true;
+        d.video_playing = true;
+        for b in ps {
+            d.push_stream_byte(b);
+        }
+        d.process_stream();
+        // Run enough vsyncs (25fps / 50Hz => 0.5 frames/vsync) to present the frame and hit sequence_end + drained FIFO.
+        for _ in 0..8 {
+            d.on_vsync();
+        }
+
+        let isr = d.get_fmv_word(FMV_ISR);
+        assert!(!d.video_playing, "playback must stop after 0xB7 sequence end");
+        assert_ne!(isr & FMV_IRQ_EII, 0, "Program End (0xB9) must assert FMV_IRQ_EII");
+        assert_ne!(isr & FMV_IRQ_ESI, 0, "Sequence End (0xB7) must assert FMV_IRQ_ESI");
+        assert_ne!(isr & FMV_IRQ_EOD, 0, "Sequence End (0xB7) must assert FMV_IRQ_EOD");
+        assert_ne!(isr & FMV_IRQ_NDAT, 0, "Drained FIFO at sequence end must assert FMV_IRQ_NDAT");
     }
 }

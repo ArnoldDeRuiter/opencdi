@@ -64,6 +64,10 @@ path = "src/lib.rs"
 name = "m68k"
 path = "src/main.rs"
 
+[[test]]
+name = "scc68070_timing"
+path = "tests/scc68070_timing.rs"
+
 [[bench]]
 name = "microbench"
 path = "benches/microbench.rs"
@@ -97,3 +101,5 @@ optional = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies.cranelift-module]
 version = "0.132.0"
 optional = true
+
+[workspace]

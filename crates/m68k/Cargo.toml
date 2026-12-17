@@ -68,6 +68,10 @@ path = "src/main.rs"
 name = "scc68070_timing"
 path = "tests/scc68070_timing.rs"
 
+[[test]]
+name = "singlestep_68000"
+path = "tests/singlestep_68000.rs"
+
 [[bench]]
 name = "microbench"
 path = "benches/microbench.rs"

@@ -237,6 +237,5 @@ const KNOWN_FAILS: &[(&str, u64)] = &[
     ("CHK", 321),  // N flag after an in-range check
     ("DIVS", 1900), // flags on overflow
     ("DIVU", 1248), // C not cleared on overflow
-    ("LINK", 1005), // LINK A7 pushes the pre-decrement A7
     ("RTE", 4011), // 68010-style frame with a format word, as on the 68070
 ];

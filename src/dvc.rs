@@ -19,6 +19,7 @@ pub const FMV_DISPLAY_PERIOD: usize = 0xAA;
 pub const FMV_SYSCMD: usize = 0xC0;
 pub const FMV_VIDCMD: usize = 0xC2;
 pub const FMV_STREAM: usize = 0xC4;
+pub const FMV_SYNC: usize = 0xC6; // bit 2: pictures follow the system clock
 pub const FMV_IVEC: usize = 0xDC;
 pub const FMV_XFER: usize = 0xDE;
 pub const FMV_BORDER_R: usize = 0x66;
@@ -586,6 +587,7 @@ pub struct Dvc {
     pub audio_armed: bool,
     pub audio_enabled: bool,
     pub vcd_pixel_clock_13_5: bool,
+    pub catching_up: bool, // pictures run 1/8 period shorter until they are back on the sound's clock
     pub slow_motion: u8, // each picture lasts this many extra picture periods (0 = normal speed)
 
     // Timecode tracking
@@ -697,6 +699,7 @@ impl Dvc {
             audio_armed: false,
             audio_enabled: false,
             vcd_pixel_clock_13_5: false,
+            catching_up: false,
             slow_motion: 0,
 
             display_timecode: 0,
@@ -787,6 +790,7 @@ impl Dvc {
     pub fn reset_video_stream(&mut self) {
         self.video_playing = false;
         self.slow_motion = 0;
+        self.catching_up = false;
         self.video_armed = false;
         self.decoder_enabled = false;
         self.fmv_playback_active = false;
@@ -1811,6 +1815,25 @@ impl Dvc {
         }
     }
 
+    // How far the next picture is behind the clock of the separately fed sound, in 90 kHz units; None when they cannot be compared.
+    fn picture_lateness(&self, fps: f64) -> Option<i64> {
+        let playing = self.fma_dma_seen && self.fma_started && self.audio_enabled && !self.audio_stopped;
+        if !playing || !self.video_pts_valid || self.get_fmv_word(FMV_SYNC) & 0x0004 == 0 {
+            return None;
+        }
+        let clock = (self.fma_demux.run? << 2) & 0x1_FFFF_FFFF;
+        let ticks = (self.frames_presented_count as f64 * 90_000.0 / fps).round() as u64;
+        let late = Self::pts_diff_i64(clock, self.video_pts_base.wrapping_add(ticks) & 0x1_FFFF_FFFF);
+        // A larger gap means sound and picture come from unrelated streams.
+        (late.abs() < 5 * 90_000).then_some(late)
+    }
+
+    fn update_catch_up(&mut self, fps: f64) {
+        let picture = 90_000.0 / fps;
+        let limit = if self.catching_up { 0.75 } else { 1.5 };
+        self.catching_up = self.slow_motion == 0 && self.picture_lateness(fps).is_some_and(|late| late as f64 > limit * picture);
+    }
+
     fn is_pending_frame_due(&self) -> bool {
         if !self.has_pending_frame || !self.video_pts_valid {
             return true;
@@ -2007,7 +2030,9 @@ impl Dvc {
         let fps = if self.fps > 0.0 { self.fps } else { 25.0 };
         let vsync_hz = if self.vsync_hz > 0.0 { self.vsync_hz } else { 50.0 };
         if self.video_playing {
-            self.frame_accum += fps / vsync_hz / (self.slow_motion as f64 + 1.0);
+            self.update_catch_up(fps);
+            let period = if self.catching_up { 0.875 } else { self.slow_motion as f64 + 1.0 };
+            self.frame_accum += fps / vsync_hz / period;
         } else if self.decoder_enabled
             && !self.video_armed
             && self.video_idle_vsyncs >= 3
@@ -2170,7 +2195,7 @@ opencdi::impl_state!(Dvc {
     fma_regs, fmv_regs,
     fma_cmd, fma_isr, fma_ier, fma_ivec, fmv_isr, fmv_ier, fmv_ivec, fmv_playback_active, fmv_decoder_active,
     total_cycles, dclk, dclk_accum, timer_accum, timer_counter,
-    video_playing, video_armed, decoder_enabled, audio_armed, audio_enabled, vcd_pixel_clock_13_5, slow_motion,
+    video_playing, video_armed, decoder_enabled, audio_armed, audio_enabled, vcd_pixel_clock_13_5, slow_motion, catching_up,
     display_timecode, decoder_timecode, display_frame_counter, decoder_frame_counter, fps, frame_accum, vsync_hz,
     last_seq_width, last_seq_height, last_seq_fps, last_seq_par,
     video_bytes_this_vsync, video_idle_vsyncs, has_pending_frame, pending_frame_idx, pending_frame_pts,
@@ -2936,6 +2961,29 @@ mod trick_and_sync_tests {
             });
             assert_eq!(due, Some(vsyncs));
         }
+    }
+
+    #[test]
+    fn late_pictures_catch_up_with_the_sound_clock() {
+        let mut d = Dvc::new();
+        (d.fma_dma_seen, d.fma_started, d.audio_enabled, d.audio_stopped) = (true, true, true, false);
+        (d.video_pts_valid, d.video_pts_base) = (true, 900_000);
+        d.set_fmv_word(FMV_SYNC, 0x882E);
+        let mut check = |d: &mut Dvc, late: u64| {
+            d.fma_demux.run = Some((900_000 + late) >> 2);
+            d.update_catch_up(25.0);
+            d.catching_up
+        };
+        assert!(!check(&mut d, 5_000));
+        assert!(check(&mut d, 60_000));
+        assert!(check(&mut d, 4_000));
+        assert!(!check(&mut d, 2_600));
+        assert!(!check(&mut d, 500_000));
+        d.slow_motion = 3;
+        assert!(!check(&mut d, 60_000));
+        d.slow_motion = 0;
+        d.set_fmv_word(FMV_SYNC, 0x8801);
+        assert!(!check(&mut d, 60_000));
     }
 
     #[test]

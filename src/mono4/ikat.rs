@@ -38,7 +38,7 @@ pub struct Ikat {
     pub disc_present: bool,
     pub disc_kind: u8, // 1 music, 2 CD-i, 4 bridge disc (Video CD, Photo CD)
     pub disc_timer: u32, // cycles until a disc put in while the player runs is reported, 0 for none
-    pub door_open: bool, // set by port D A6, cleared by A7; not saved
+    pub door_open: bool, // set by port D A6, cleared by A7
     pub drive_busy: bool, // drive seeking or reading; set by the bus before each write
     pub drive_event: Option<DriveEvent>,
     pub reset_request: bool,
@@ -405,7 +405,7 @@ impl Ikat {
 }
 
 opencdi::impl_state!(Port { cmd, reply, len } skip {});
-opencdi::impl_state!(Ikat { mode, imr, ports, keyboard_enabled, pal, disc_present, disc_timer, pointer, reported, toc_reply, reset_request } skip { disc_kind, door_open, drive_busy, drive_event, loud, trace });
+opencdi::impl_state!(Ikat { mode, imr, ports, keyboard_enabled, pal, disc_present, disc_timer, pointer, reported, door_open, toc_reply, reset_request } skip { disc_kind, drive_busy, drive_event, loud, trace });
 
 #[cfg(test)]
 mod tests {
@@ -530,6 +530,19 @@ mod tests {
         k.update_pointer(385, 280, 0);
         let r: Vec<u8> = (0..4).map(|_| k.read(0x0B, 0)).collect();
         assert_eq!(r, [0x40, 0x01, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn a_loaded_state_has_its_own_door() {
+        use opencdi::savestate::{Reader, State};
+        for open in [false, true] {
+            let mut k = Ikat { door_open: open, ..Ikat::default() };
+            let mut saved = Vec::new();
+            k.save(&mut saved);
+            k.door_open = !open;
+            k.load(&mut Reader::new(&saved)).unwrap();
+            assert_eq!(k.door_open, open);
+        }
     }
 
     #[test]

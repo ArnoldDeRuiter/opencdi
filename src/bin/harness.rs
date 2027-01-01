@@ -175,10 +175,7 @@ fn main() {
             }
             for (_, act) in tray.iter().filter(|(f, _)| *f == frame) {
                 match act.as_str() {
-                    "eject" => {
-                        m.bus.slave.set_disc_inserted(false, 0x02);
-                        m.bus.cdrom = None;
-                    }
+                    "eject" => m.bus.eject_disc(),
                     "insert" => m.bus.load_cdrom(disc).expect("insert disc"),
                     "swap" => m.bus.change_disc(disc).expect("swap disc"),
                     _ => usage(),

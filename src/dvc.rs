@@ -230,6 +230,11 @@ pub struct MpegSystemDemux {
     pub first_video_pts: Option<u64>,
     pub last_video_pts: Option<u64>,
     pub last_video_dts: Option<u64>,
+    /// PTS of the first intra picture, the first one the decoder can show; `intra_scan` holds the last six video bytes until it is found.
+    pub first_intra_pts: Option<u64>,
+    pub intra_scan: u64,
+    pub intra_scan_pts: Option<u64>,
+    pub intra_scan_done: bool,
     pub first_audio_pts: Option<u64>,
     pub last_audio_pts: Option<u64>,
     pub selected_audio_stream: Option<u8>,
@@ -276,6 +281,7 @@ impl MpegSystemDemux {
         self.first_video_pts = None;
         self.last_video_pts = None;
         self.last_video_dts = None;
+        self.restart_intra_scan();
         self.first_audio_pts = None;
         self.last_audio_pts = None;
         self.program_ends = 0;
@@ -288,6 +294,34 @@ impl MpegSystemDemux {
         self.last_due = None;
         self.interval = 0;
         self.events.clear();
+    }
+
+    fn restart_intra_scan(&mut self) {
+        self.first_intra_pts = None;
+        self.intra_scan = u64::MAX;
+        self.intra_scan_pts = None;
+        self.intra_scan_done = false;
+    }
+
+    // A packet's PTS belongs to the first picture whose start code begins in that packet.
+    fn scan_first_intra(&mut self, payload: &[u8], pts: Option<u64>) {
+        if self.intra_scan_done {
+            return;
+        }
+        let (mut earlier, mut here) = (self.intra_scan_pts.take(), pts);
+        for (i, &b) in payload.iter().enumerate() {
+            self.intra_scan = self.intra_scan << 8 | u64::from(b);
+            if self.intra_scan >> 16 & 0xFFFF_FFFF != 0x0000_0100 {
+                continue;
+            }
+            let pts = if i >= 5 { here.take() } else { earlier.take() };
+            if self.intra_scan >> 3 & 7 == 1 {
+                self.first_intra_pts = pts;
+                self.intra_scan_done = true;
+                return;
+            }
+        }
+        self.intra_scan_pts = here;
     }
 
     fn save_due(&mut self, t: u64) -> bool {
@@ -453,6 +487,7 @@ impl MpegSystemDemux {
             && self.selected_video_stream.map_or(true, |selected| stream_id & 0x0F == selected)
         {
             self.video.extend_from_slice(payload);
+            self.scan_first_intra(payload, pts);
             if let Some(pts) = pts {
                 self.first_video_pts.get_or_insert(pts);
                 self.last_video_pts = Some(pts);
@@ -1441,6 +1476,7 @@ impl Dvc {
                         self.video_decoder = None;
                         self.min_video_pts_seen = 0;
                         self.has_min_video_pts = false;
+                        self.demux.restart_intra_scan();
                     }
                 }
                 if value & 0x0020 != 0 || value & 0x0040 != 0 { // CONTINUE / STEP
@@ -1968,7 +2004,9 @@ impl Dvc {
             self.cache_sequence_params();
             let fps = if self.fps > 0.0 { self.fps } else { 25.0 };
             if !self.video_pts_valid {
-                if let Some(base) = if self.has_min_video_pts {
+                if let Some(base) = if self.demux.first_intra_pts.is_some() {
+                    self.demux.first_intra_pts
+                } else if self.has_min_video_pts {
                     Some(self.min_video_pts_seen)
                 } else {
                     self.demux.first_video_pts
@@ -2214,7 +2252,7 @@ opencdi::impl_state!(Dvc {
 });
 
 opencdi::impl_state!(MpegSystemDemux {
-    pending, video, audio, last_scr, first_video_pts, last_video_pts, last_video_dts, first_audio_pts, last_audio_pts,
+    pending, video, audio, last_scr, first_video_pts, last_video_pts, last_video_dts, first_intra_pts, intra_scan, intra_scan_pts, intra_scan_done, first_audio_pts, last_audio_pts,
     selected_audio_stream, selected_video_stream, program_ends, scr_base, mux_rate, pack_bytes, run, run_frac, due, last_due, interval,
 } skip { events });
 
@@ -2667,6 +2705,32 @@ mod timing_tests {
         d_av.demux.program_ends = 1;
         d_av.process_stream();
         assert_ne!(d_av.get_fma_word(FMA_ISR) & FMA_IRQ_EOI, 0);
+    }
+
+    // A picture header with its type (1 intra, 2 predicted, 3 bidirectional) and two bytes of slice data.
+    fn picture(kind: u8) -> [u8; 8] {
+        [0, 0, 1, 0, 0, kind << 3, 0x55, 0x55]
+    }
+
+    #[test]
+    fn a_film_entered_mid_group_takes_its_time_from_the_first_intra_picture() {
+        let (b, i, p) = (picture(3), picture(1), picture(2));
+        let cases: [(&str, Vec<(Option<u64>, Vec<u8>)>, Option<u64>); 4] = [
+            ("intra first", vec![(Some(1_000), i.to_vec()), (Some(4_600), b.to_vec())], Some(1_000)),
+            ("after skipped pictures", vec![(Some(1_000), b.to_vec()), (Some(11_800), [&i[..], &p].concat()), (Some(4_600), b.to_vec())], Some(11_800)),
+            ("header split over packets", vec![(Some(1_000), b.to_vec()), (Some(11_800), i[..4].to_vec()), (Some(4_600), [&i[4..], &b].concat())], Some(11_800)),
+            ("intra without its own time", vec![(Some(1_000), [&b[..], &i].concat()), (Some(11_800), i.to_vec())], None),
+        ];
+        for (name, packets, want) in cases {
+            let mut d = MpegSystemDemux::default();
+            d.clear();
+            for (pts, payload) in &packets {
+                d.feed(&video_packet(*pts, payload));
+            }
+            assert_eq!(d.first_intra_pts, want, "{name}");
+            d.clear();
+            assert_eq!(d.first_intra_pts, None);
+        }
     }
 
     fn video_packet(pts: Option<u64>, payload: &[u8]) -> Vec<u8> {

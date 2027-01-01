@@ -15,6 +15,7 @@ const ENV_GET_LOG_INTERFACE: c_uint = 27;
 const ENV_GET_VARIABLE: c_uint = 15;
 const ENV_SET_MEMORY_MAPS: c_uint = 36 | 0x10000;
 const ENV_SET_VARIABLES: c_uint = 16;
+const ENV_SET_DISK_CONTROL_INTERFACE: c_uint = 13;
 const PIXEL_FORMAT_XRGB8888: c_uint = 1;
 const MEMORY_SYSTEM_RAM: c_uint = 2;
 const DEVICE_JOYPAD: c_uint = 1;
@@ -58,6 +59,16 @@ struct Variable {
     value: *const c_char,
 }
 
+// The first fields of retro_disk_control_callback.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DiskControl {
+    set_eject_state: unsafe extern "C" fn(bool) -> bool,
+    get_eject_state: unsafe extern "C" fn() -> bool,
+    get_image_index: unsafe extern "C" fn() -> c_uint,
+    set_image_index: unsafe extern "C" fn(c_uint) -> bool,
+}
+
 #[repr(C)]
 struct GameInfo {
     path: *const c_char,
@@ -81,6 +92,7 @@ struct HostState {
     options: Vec<(CString, CString)>,
     map_counts: Vec<u32>,
     audio_out: Option<Vec<u8>>,
+    disks: Option<DiskControl>,
 }
 
 static HOST: Mutex<Option<HostState>> = Mutex::new(None);
@@ -113,6 +125,10 @@ unsafe extern "C" fn env_cb(cmd: c_uint, data: *mut c_void) -> bool {
         }
         ENV_GET_LOG_INTERFACE => false,
         ENV_SET_VARIABLES => true,
+        ENV_SET_DISK_CONTROL_INTERFACE => {
+            h.disks = Some(unsafe { *(data as *const DiskControl) });
+            true
+        }
         ENV_SET_MEMORY_MAPS => {
             h.map_counts.push(unsafe { *(data as *const u32).add(2) });
             true
@@ -190,7 +206,7 @@ unsafe extern "C" fn input_state_cb(port: c_uint, device: c_uint, _index: c_uint
 }
 
 fn usage() -> ! {
-    eprintln!("usage: test_host <core.so> <system_dir> [frames=600] [game_path|none] [--replay <script|@file> | --memory] [--sample <n>] [--roundtrip <frame> [--fresh]] [--option <key>=<value>]... [--reset-at <frame> [--reset-option <key>=<value>]...] [--audio-out <file.s16>] [--state-out <frame> <file>] [--state-in <file>] [--timing <slow_ms>]");
+    eprintln!("usage: test_host <core.so> <system_dir> [frames=600] [game_path|none] [--replay <script|@file> | --memory] [--sample <n>] [--roundtrip <frame> [--fresh]] [--option <key>=<value>]... [--reset-at <frame> [--reset-option <key>=<value>]...] [--disc-at <frame> <index>]... [--audio-out <file.s16>] [--state-out <frame> <file>] [--state-in <file>] [--timing <slow_ms>]");
     std::process::exit(2);
 }
 
@@ -291,6 +307,7 @@ fn main() {
     let mut fresh = false;
     let mut options = Vec::new();
     let mut reset_at: Option<u64> = None;
+    let mut disc_at: Vec<(u64, c_uint)> = Vec::new();
     let mut reset_options: Vec<(CString, CString)> = Vec::new();
     let mut audio_out: Option<String> = None;
     let mut state_out: Option<(u64, String)> = None;
@@ -319,6 +336,11 @@ fn main() {
                 options.push((CString::new(k).unwrap(), CString::new(v).unwrap()));
             }
             "--reset-at" => { i += 1; reset_at = Some(a.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage())); }
+            "--disc-at" => {
+                let n = |k: usize| a.get(i + k).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage());
+                disc_at.push((n(1) as u64, n(2)));
+                i += 2;
+            }
             "--reset-option" => {
                 i += 1;
                 let (k, v) = a.get(i).and_then(|s| s.split_once('=')).unwrap_or_else(|| usage());
@@ -340,6 +362,7 @@ fn main() {
         usage();
     }
     *HOST.lock().unwrap() = Some(HostState {
+        disks: None,
         sysdir: CString::new(a[2].as_str()).unwrap(),
         video_all: FNV_OFFSET,
         video_last: FNV_OFFSET,
@@ -444,6 +467,12 @@ fn main() {
                 let ram = std::slice::from_raw_parts(mem_data(MEMORY_SYSTEM_RAM) as *const u8, mem_size(MEMORY_SYSTEM_RAM));
                 let pointer = mm.at(frame, ram);
                 with_host(|h| h.pointer = pointer);
+            }
+            for &(_, index) in disc_at.iter().filter(|(f, _)| *f == frame) {
+                // Outside the lock: the calls may log through the environment.
+                let d = with_host(|h| h.disks).expect("core has no disc control");
+                let done = (d.set_eject_state)(true) && (d.get_eject_state)() && (d.set_image_index)(index) && (d.set_eject_state)(false);
+                println!("HOST disc-at={} index={} done={}", frame, (d.get_image_index)(), done);
             }
             if reset_at == Some(frame) {
                 let before = with_host(|h| h.map_counts.last().copied());

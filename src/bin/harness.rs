@@ -147,8 +147,12 @@ fn main() {
     m.reset();
     if let Some(p) = nvram_in {
         let data = std::fs::read(p).unwrap_or_else(|e| panic!("read nvram {}: {}", p, e));
-        let n = data.len().min(m.bus.nvram.ram.len());
-        m.bus.nvram.ram[..n].copy_from_slice(&data[..n]);
+        let ram = match m.bus.mono4.as_deref_mut() {
+            Some(m4) => &mut m4.nvram.ram[..],
+            None => &mut m.bus.nvram.ram[..],
+        };
+        let n = data.len().min(ram.len());
+        ram[..n].copy_from_slice(&data[..n]);
     }
 
     let mut video_all = FNV_OFFSET;
@@ -296,7 +300,8 @@ fn main() {
         }
     }
     if let Some(p) = nvram_out {
-        if let Err(e) = std::fs::write(p, &m.bus.nvram.ram[..]) {
+        let ram = m.bus.mono4.as_deref().map_or(&m.bus.nvram.ram[..], |m4| &m4.nvram.ram[..]);
+        if let Err(e) = std::fs::write(p, ram) {
             eprintln!("cannot write nvram {}: {}", p, e);
             std::process::exit(1);
         }

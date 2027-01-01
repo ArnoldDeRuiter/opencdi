@@ -622,7 +622,7 @@ pub struct Dvc {
     pub audio_armed: bool,
     pub audio_enabled: bool,
     pub vcd_pixel_clock_13_5: bool,
-    pub catching_up: bool, // pictures run 1/8 period shorter until they are back on the sound's clock
+    pub sync_step: i32, // 1: late pictures run 1/8 period shorter, -1: early ones 1/8 longer, until they are back on the stream's clock
     pub slow_motion: u8, // each picture lasts this many extra picture periods (0 = normal speed)
 
     // Timecode tracking
@@ -734,7 +734,7 @@ impl Dvc {
             audio_armed: false,
             audio_enabled: false,
             vcd_pixel_clock_13_5: false,
-            catching_up: false,
+            sync_step: 0,
             slow_motion: 0,
 
             display_timecode: 0,
@@ -825,7 +825,7 @@ impl Dvc {
     pub fn reset_video_stream(&mut self) {
         self.video_playing = false;
         self.slow_motion = 0;
-        self.catching_up = false;
+        self.sync_step = 0;
         self.video_armed = false;
         self.decoder_enabled = false;
         self.fmv_playback_active = false;
@@ -1854,23 +1854,23 @@ impl Dvc {
         }
     }
 
-    // How far the next picture is behind the clock of the separately fed sound, in 90 kHz units; None when they cannot be compared.
+    // How far the next picture is behind the clock of its own stream, in 90 kHz units, for films with separately fed sound; None when they cannot be compared.
     fn picture_lateness(&self, fps: f64) -> Option<i64> {
         let playing = self.fma_dma_seen && self.fma_started && self.audio_enabled && !self.audio_stopped;
         if !playing || !self.video_pts_valid || self.get_fmv_word(FMV_SYNC) & 0x0004 == 0 {
             return None;
         }
-        let clock = (self.fma_demux.run? << 2) & 0x1_FFFF_FFFF;
+        let clock = self.demux.last_scr?;
         let ticks = (self.frames_presented_count as f64 * 90_000.0 / fps).round() as u64;
         let late = Self::pts_diff_i64(clock, self.video_pts_base.wrapping_add(ticks) & 0x1_FFFF_FFFF);
-        // A larger gap means sound and picture come from unrelated streams.
-        (late.abs() < 5 * 90_000).then_some(late)
+        // A larger gap means the time stamps jumped; once the data has ended the clock stands still and the last pictures only look early.
+        (late.abs() < 5 * 90_000 && (late > 0 || self.video_idle_vsyncs < 3)).then_some(late)
     }
 
-    fn update_catch_up(&mut self, fps: f64) {
-        let picture = 90_000.0 / fps;
-        let limit = if self.catching_up { 0.75 } else { 1.5 };
-        self.catching_up = self.slow_motion == 0 && self.picture_lateness(fps).is_some_and(|late| late as f64 > limit * picture);
+    fn update_sync_step(&mut self, fps: f64) {
+        let late = if self.slow_motion == 0 { self.picture_lateness(fps) } else { None }.unwrap_or(0) as f64 * fps / 90_000.0;
+        let limit = if late.signum() == self.sync_step as f64 { 0.75 } else { 1.5 };
+        self.sync_step = if late.abs() > limit { late.signum() as i32 } else { 0 };
     }
 
     fn is_pending_frame_due(&self) -> bool {
@@ -2071,8 +2071,8 @@ impl Dvc {
         let fps = if self.fps > 0.0 { self.fps } else { 25.0 };
         let vsync_hz = if self.vsync_hz > 0.0 { self.vsync_hz } else { 50.0 };
         if self.video_playing {
-            self.update_catch_up(fps);
-            let period = if self.catching_up { 0.875 } else { self.slow_motion as f64 + 1.0 };
+            self.update_sync_step(fps);
+            let period = self.slow_motion as f64 + 1.0 - self.sync_step as f64 / 8.0;
             self.frame_accum += fps / vsync_hz / period;
         } else if self.decoder_enabled
             && !self.video_armed
@@ -2236,7 +2236,7 @@ opencdi::impl_state!(Dvc {
     fma_regs, fmv_regs,
     fma_cmd, fma_isr, fma_ier, fma_ivec, fmv_isr, fmv_ier, fmv_ivec, fmv_playback_active, fmv_decoder_active,
     total_cycles, dclk, dclk_accum, timer_accum, timer_counter,
-    video_playing, video_armed, decoder_enabled, audio_armed, audio_enabled, vcd_pixel_clock_13_5, slow_motion, catching_up,
+    video_playing, video_armed, decoder_enabled, audio_armed, audio_enabled, vcd_pixel_clock_13_5, slow_motion, sync_step,
     display_timecode, decoder_timecode, display_frame_counter, decoder_frame_counter, fps, frame_accum, vsync_hz,
     last_seq_width, last_seq_height, last_seq_fps, last_seq_par,
     video_bytes_this_vsync, video_idle_vsyncs, has_pending_frame, pending_frame_idx, pending_frame_pts,
@@ -3035,26 +3035,26 @@ mod trick_and_sync_tests {
     }
 
     #[test]
-    fn late_pictures_catch_up_with_the_sound_clock() {
+    fn pictures_away_from_the_stream_clock_are_brought_back() {
         let mut d = Dvc::new();
         (d.fma_dma_seen, d.fma_started, d.audio_enabled, d.audio_stopped) = (true, true, true, false);
         (d.video_pts_valid, d.video_pts_base) = (true, 900_000);
         d.set_fmv_word(FMV_SYNC, 0x882E);
-        let mut check = |d: &mut Dvc, late: u64| {
-            d.fma_demux.run = Some((900_000 + late) >> 2);
-            d.update_catch_up(25.0);
-            d.catching_up
+        let check = |d: &mut Dvc, late: i64| {
+            d.demux.last_scr = Some((900_000 + late) as u64);
+            d.update_sync_step(25.0);
+            d.sync_step
         };
-        assert!(!check(&mut d, 5_000));
-        assert!(check(&mut d, 60_000));
-        assert!(check(&mut d, 4_000));
-        assert!(!check(&mut d, 2_600));
-        assert!(!check(&mut d, 500_000));
+        for (late, step) in [(5_000, 0), (60_000, 1), (4_000, 1), (2_600, 0), (-5_000, 0), (-6_000, -1), (-2_800, -1), (-2_600, 0), (-6_000, -1), (6_000, 1), (500_000, 0)] {
+            assert_eq!(check(&mut d, late), step, "{late}");
+        }
+        d.video_idle_vsyncs = 3;
+        assert_eq!((check(&mut d, -6_000), check(&mut d, 6_000)), (0, 1));
         d.slow_motion = 3;
-        assert!(!check(&mut d, 60_000));
+        assert_eq!(check(&mut d, 60_000), 0);
         d.slow_motion = 0;
         d.set_fmv_word(FMV_SYNC, 0x8801);
-        assert!(!check(&mut d, 60_000));
+        assert_eq!(check(&mut d, 60_000), 0);
     }
 
     #[test]

@@ -1701,10 +1701,14 @@ mod disc_control {
                 log(RETRO_LOG_INFO, "no disc in");
                 return true;
             };
+            let mono4 = m.bus.mono4.is_some();
             match m.bus.change_disc(&path) {
                 Ok(()) => {
                     if let Some(spec) = core.spec.as_mut() {
                         spec.disc = Some(path.clone());
+                    }
+                    if mono4 {
+                        core.autoplay.disc_changed();
                     }
                     lock(&DISCS).inserted = Some(index);
                     log(RETRO_LOG_INFO, &format!("disc {} in: {}", index + 1, path.display()));
@@ -1899,7 +1903,7 @@ mod disc_control {
 // the pointer goes to PLAY CD-I and presses it twice over four seconds, and the
 // player's input waits until the disc's own program runs in RAM or the shell
 // has closed. On the 490 Play is pressed once, when the shell's pointer has been
-// on screen for three seconds. opencdi_autoplay off leaves the shell waiting, as --no-autoplay.
+// on screen for four seconds. opencdi_autoplay off leaves the shell waiting, as --no-autoplay.
 mod autoplay {
     use super::*;
     use opencdi::bus::CdiBus;
@@ -1929,6 +1933,13 @@ mod autoplay {
         // Power on: the clicks may run again; the option stays.
         pub fn reset(&mut self) {
             *self = Autoplay { enabled: self.enabled, ..Autoplay::new() };
+        }
+
+        // The 490 needs up to three seconds to read a new disc before Play works.
+        pub fn disc_changed(&mut self) {
+            if !self.launched && self.ready < 240 {
+                self.ready = 0;
+            }
         }
 
         // The program's update_input stands aside on the same test.

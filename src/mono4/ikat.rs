@@ -142,6 +142,12 @@ impl Ikat {
         }
     }
 
+    /// A touch or other position the cursor must be on, wherever the title moved it: always reported absolute.
+    pub fn place_pointer(&mut self, x: i32, y: i32, buttons: u8) {
+        self.reported = None;
+        self.update_pointer(x, y, buttons);
+    }
+
     // Moves up to 127 per axis go out as relative reports so a position the title set itself stays valid; larger jumps and the enable report are absolute: x and y scaled to 0..1023, second byte bit 4 always set (never read by the BIOS); the third button presses buttons 1 and 2.
     fn send_pointer(&mut self) {
         let (x, y, b) = self.pointer;
@@ -519,6 +525,19 @@ mod tests {
         k.push_pointer(0, -3);
         let r: Vec<u8> = (0..4).map(|_| k.read(0x0B, 0)).collect();
         assert_eq!(r, [0x4C, 0x00, 0x3D, 0x00]);
+    }
+
+    #[test]
+    fn a_placed_pointer_is_always_absolute() {
+        let mut k = Ikat { pointer: (384, 280, 0), ..Ikat::default() };
+        k.write(0x1B, 0x08, 0);
+        (0..4).for_each(|_| { k.read(0x0B, 0); });
+        k.place_pointer(385, 280, 1);
+        let r: Vec<u8> = (0..4).map(|_| k.read(0x0B, 0)).collect();
+        assert_eq!(r, [0x68, 0x18, 0x01, 0x80]);
+        k.update_pointer(386, 280, 0);
+        let r: Vec<u8> = (0..4).map(|_| k.read(0x0B, 0)).collect();
+        assert_eq!(r, [0x40, 0x01, 0x00, 0x00]);
     }
 
     #[test]
